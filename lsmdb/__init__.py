@@ -36,6 +36,21 @@ acknowledgeable formal write/delete records::
     sub = db.subscription("inspector-1")
     assert sub.fetch(100) == []      # acknowledged prefix stays confirmed
 
+Named restore points fix the formal data durably and can be reopened by name
+after compaction, close and reopen.  A rollback preview diffs one point against
+the current formal data over a half-open key interval and confirms atomically,
+reverting only that interval::
+
+    db.put(b"dev-05", b"good")
+    db.create_restore_point("before-edit")
+    db.put(b"dev-05", b"bad")
+
+    preview = db.preview_rollback("before-edit", b"dev-00", b"dev-32")
+    preview.changes[0].kind          # "replace"
+    preview.confirm()                # atomic; a concurrent in-interval write
+                                     # raises RollbackConflictError instead
+    assert db.get(b"dev-05") == b"good"
+
 Quick start::
 
     import lsmdb
@@ -52,15 +67,31 @@ from .errors import (
     ClosedError,
     CorruptionError,
     DatabaseLockedError,
+    InvalidRestorePointError,
+    InvalidRollbackError,
     InvalidRoundError,
     InvalidSubscriptionError,
     LSMDBError,
     OverlayError,
+    RestorePointError,
+    RestorePointExistsError,
+    RestorePointNotFoundError,
+    RollbackConflictError,
+    RollbackError,
+    RollbackPreviewError,
     RoundError,
     SubscriptionError,
     SubscriptionExistsError,
     SubscriptionNotFoundError,
     SubscriptionPositionError,
+)
+from .restore import (
+    RestorePoint,
+    RestorePointStore,
+    RollbackChange,
+    RollbackPreview,
+    RollbackResult,
+    compute_changes,
 )
 from .subscriptions import (
     ChangeRecord,
@@ -93,5 +124,19 @@ __all__ = [
     "SubscriptionExistsError",
     "SubscriptionNotFoundError",
     "SubscriptionPositionError",
+    "RestorePoint",
+    "RestorePointStore",
+    "RestorePointError",
+    "InvalidRestorePointError",
+    "RestorePointExistsError",
+    "RestorePointNotFoundError",
+    "RollbackChange",
+    "RollbackPreview",
+    "RollbackResult",
+    "compute_changes",
+    "RollbackError",
+    "RollbackConflictError",
+    "RollbackPreviewError",
+    "InvalidRollbackError",
     "__version__",
 ]

@@ -327,6 +327,75 @@ Semantics:
 Common API aliases include `create_subscription`, `register_subscription`,
 `watch`, `fetch/poll/receive/collect_records`, and `confirm/acknowledge`.
 
+### Named restore points and key-range rollback
+
+A restore point is a fixed, self-contained copy of the formal key/value data at
+the moment it was created.  Unlike a read transaction it is durable: it
+survives compaction, `close()` and reopening the database, and can be reopened
+by name and point-read or scanned.  Values never change, and reusing a name is
+rejected rather than overwriting the existing point.
+
+```python
+db = lsmdb.open("/tmp/config-db")
+
+for i in range(32):
+    db.put(b"dev-%02d" % i, b"good-%02d" % i)
+point = db.create_restore_point("before-bulk-edit")
+
+# A mistaken batch edit damages an interval.
+for i in range(4, 20):
+    db.put(b"dev-%02d" % i, b"bad-%02d" % i)
+db.put(b"dev-99", b"unrelated-new")
+
+db.close()
+db = lsmdb.open("/tmp/config-db")          # point survives reopen
+point = db.restore_point("before-bulk-edit")
+assert point.get(b"dev-05") == b"good-05"
+assert dict(point.scan(b"dev-00", b"dev-32")) == {
+    b"dev-%02d" % i: b"good-%02d" % i for i in range(32)
+}
+
+# Preview a rollback over a half-open raw-byte interval.
+preview = db.preview_rollback("before-bulk-edit", b"dev-04", b"dev-64")
+for change in preview.changes:              # sorted by key
+    change.key, change.kind                 # kind: "add" | "replace" | "delete"
+    change.before, change.after             # None when that side is absent
+    change.before_present, change.after_present
+
+preview.confirm()                           # atomic; interval only
+assert db.get(b"dev-05") == b"good-05"
+assert db.get(b"dev-99") == b"unrelated-new"   # outside interval untouched
+```
+
+Semantics:
+
+- A restore point captures **formal** data only (ordinary `put`/`delete`).
+  Round overrides are never included.  Creating a point takes a consistent
+  snapshot while ordinary writes and compaction continue; the snapshot lives in
+  its own immutable SSTables under `restore_points/`.
+- A preview lists only keys that genuinely differ: keys to add (present at the
+  point, absent now), replace (different values) or delete (absent at the point,
+  present now).  Equal values produce no entry.  It is computed from one fixed
+  formal view captured at preview time; reads and compaction proceed meanwhile.
+- A confirmation applies the whole interval to the restore point's formal data
+  and leaves keys outside the interval untouched.  It is written as **one
+  atomic WAL frame**, so a crash mid-write applies all of it or none of it.
+  Subscription queues observe the rollback records in commit order; keys whose
+  value was already correct generate no change.
+- A preview is only confirmable in the database open that produced it.  If any
+  successful formal write/delete touches a key in the interval after the
+  preview's view was captured, confirmation raises
+  `RollbackConflictError` without changing data or subscription progress — even
+  if the key was later set back to its previewed value, inserted-then-deleted,
+  or compacted away.  Writes outside the interval, compaction, and round changes
+  never cause a conflict; take a new preview and confirm again.
+
+APIs/aliases include `savepoint`/`create_restore_point`,
+`restore_point`/`get_restore_point`, `preview_rollback`/`preview_key_range`, and
+`RollbackPreview.confirm`/`apply`/`discard`.  Errors: `RestorePointExistsError`,
+`RestorePointNotFoundError`, `InvalidRestorePointError`,
+`RollbackConflictError`, `RollbackPreviewError`.
+
 ## Module layout
 
 ```
@@ -341,6 +410,7 @@ lsmdb/
   compaction.py  pick + execute size-tiered/leveled/hybrid compaction
   rounds.py      explicit rounds, override priority and round.log recovery
   subscriptions.py named byte-range change queues, positions, ack/reclamation
+  restore.py     named restore points (fixed formal snapshots) + rollback diffs
   db.py          orchestrator: open/get/put/delete/scan/rounds/tx/flush/compact/close
   errors.py      exception hierarchy
 tests/           round-override tests + unit roundtrips + oracle battery + crash tests

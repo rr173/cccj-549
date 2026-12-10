@@ -48,3 +48,48 @@ class SubscriptionNotFoundError(SubscriptionError, KeyError):
 class SubscriptionPositionError(SubscriptionError, ValueError):
     """A confirmation position is unknown, undelivered, or owned by another
     subscription."""
+
+
+class RestorePointError(LSMDBError):
+    """Base class for named restore points and key-range rollback errors."""
+
+
+class InvalidRestorePointError(RestorePointError, ValueError):
+    """A restore-point name, key interval, or rollback preview is invalid."""
+
+
+class RestorePointExistsError(RestorePointError, ValueError):
+    """A restore point with the requested name already exists."""
+
+
+class RestorePointNotFoundError(RestorePointError, KeyError):
+    """No restore point with the requested name is registered."""
+
+
+class RollbackError(RestorePointError):
+    """Base class for rollback preview/confirmation failures."""
+
+
+class RollbackConflictError(RollbackError):
+    """The formal data in the rollback interval changed after the preview was
+    taken, so the preview cannot be confirmed."""
+
+
+class RollbackPreviewError(RollbackError, ValueError):
+    """A rollback preview is closed, stale, or belongs to another database
+    open, and therefore cannot be confirmed."""
+
+
+class InvalidRollbackError(RollbackError, ValueError):
+    """A rollback preview request or confirmation is malformed."""
+
+
+# Naming conveniences used by alternative callers.
+SavepointError = RestorePointError
+InvalidSavepointError = InvalidRestorePointError
+SavepointExistsError = RestorePointExistsError
+SavepointNotFoundError = RestorePointNotFoundError
+ConflictError = RollbackConflictError
+RestorePointConflictError = RollbackConflictError
+StalePreviewError = RollbackPreviewError
+

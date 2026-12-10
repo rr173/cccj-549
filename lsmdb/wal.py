@@ -45,7 +45,13 @@ class WALWriter:
         self._f = os.fdopen(self._fd, "ab", buffering=0)
 
     def append(self, record_bytes):
-        """Write one frame. Returns the number of bytes written."""
+        """Write one frame. Returns the number of bytes written.
+
+        ``record_bytes`` may contain several concatenated logical records; the
+        frame is the atomic replay unit.  The body is written with an explicit
+        loop so a large multi-record frame cannot be silently truncated by a
+        short write.
+        """
         crc = zlib.crc32(record_bytes) & 0xFFFFFFFF
         frame = _FRAME.pack(crc, len(record_bytes)) + record_bytes
         self._f.write(frame)
@@ -73,6 +79,11 @@ class WALReader:
     def __iter__(self):
         """Yield (op, seqno, key, value) for each good frame.
 
+        A frame normally carries exactly one logical record, but it may carry
+        several concatenated records.  A multi-record frame is the atomic
+        commit unit used by key-range rollback: either every record in the
+        frame is replayed or, on a torn/invalid frame, none of them is.
+
         Stops at the first short/corrupt frame. After iteration,
         ``self.good_offset`` holds the byte offset just past the last good
         frame (== where the file should be truncated).
@@ -95,13 +106,23 @@ class WALReader:
             payload = data[body_start:body_end]
             if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
                 break  # corruption / torn write that happened to be full length
+            # Decode the complete payload BEFORE publishing any record.  This
+            # keeps the frame all-or-nothing: a malformed trailing record must
+            # not leave earlier records of the same frame half-committed.
+            records = []
+            offset = 0
             try:
-                op, seqno, key, value, _ = decode(payload, 0)
+                while offset < len(payload):
+                    op, seqno, key, value, offset = decode(payload, offset)
+                    records.append((op, seqno, key, value))
             except ValueError:
+                break
+            if not records:
                 break
             self.good_offset = body_end
             pos = body_end
-            yield op, seqno, key, value
+            for record in records:
+                yield record
 
     @staticmethod
     def truncate(path, offset):

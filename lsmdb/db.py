@@ -14,6 +14,9 @@ from .errors import (
     CorruptionError,
     DatabaseLockedError,
     InvalidRoundError,
+    RestorePointNotFoundError,
+    RollbackConflictError,
+    RollbackPreviewError,
 )
 from .manifest import SSTMeta, Manifest
 from .memtable import MemTable
@@ -31,6 +34,16 @@ from .rounds import (
     validate_target_round,
 )
 from .sstable import SSTableReader, SSTableWriter, _fsync_dir
+from .restore import (
+    RestorePointStore,
+    RollbackPreview,
+    RollbackResult,
+    compute_changes,
+    normalize_restore_name,
+    validate_rollback_interval,
+    key_in_rollback_interval,
+    write_snapshot,
+)
 from .subscriptions import (
     Subscription,
     SubscriptionManager,
@@ -200,6 +213,18 @@ class DB:
         self._round_store = None     # RoundOverlayStore
         self._round = 0
         self._subscriptions = None  # SubscriptionManager
+        # Named restore points (lazy durable store) and process-local rollback
+        # previews.  ``_db_token`` distinguishes previews made through one
+        # open from a later reopen of the same directory.
+        self._db_token = object()
+        self._restore_store = None
+        self._rollback_previews = {}
+        self._next_preview_id = 1
+        # Formal mutations logged while rollback previews are outstanding, so
+        # confirmation can detect writes that touched the interval even when
+        # the final value happens to match the previewed one.
+        self._mutation_log = []
+        self._mutation_floor = None
         # Convenience object-oriented facade (RoundFacade is defined below and
         # resolved when an instance is constructed after module import).
         self.rounds = RoundFacade(self)
@@ -289,6 +314,11 @@ class DB:
         self._subscriptions = SubscriptionManager(
             self.path, sync=self.opt.sync
         )
+
+        # Named restore points.  Loading does not open file handles until a
+        # point is read; an existing database without this directory keeps its
+        # exact original behavior.
+        self._restore_store = RestorePointStore(self.path)
 
         # recover from WAL segments (oldest -> newest)
         self._recover_wal()
@@ -727,6 +757,7 @@ class DB:
                 self._subscriptions.record_commit(
                     OP_PUT, seqno, key, value
                 )
+            self._note_formal_mutation(key)
             should_compact = self._maybe_flush()
         if should_compact:
             self._maybe_compact()
@@ -746,6 +777,7 @@ class DB:
                 self._subscriptions.record_commit(
                     OP_DELETE, seqno, key, b""
                 )
+            self._note_formal_mutation(key)
             should_compact = self._maybe_flush()
         if should_compact:
             self._maybe_compact()
@@ -950,6 +982,263 @@ class DB:
             self._check_open()
             return self._subscriptions.status(name)
 
+    # ---- named restore points and key-range rollback ------------------
+    def _note_formal_mutation(self, key, seqno=None):
+        """Record a successful formal put/delete for outstanding previews.
+
+        Called with ``_lock`` held.  Only *keys* are tracked.  That is exact
+        for conflict detection: a key that was touched and then set back to its
+        previewed value, or touched and later compacted away, still counts as
+        changed.  Entries older than the oldest outstanding preview's baseline
+        are pruned, so the log stays bounded by writes since that preview.
+        """
+        if not self._rollback_previews:
+            return
+        if seqno is None:
+            seqno = self._manifest.next_seqno - 1
+        self._mutation_log.append((seqno, key))
+        floor = self._mutation_floor
+        if floor is not None and self._mutation_log[0][0] < floor:
+            self._mutation_log = [
+                entry for entry in self._mutation_log if entry[0] >= floor
+            ]
+
+    def _add_rollback_preview_locked(self, preview):
+        self._rollback_previews[preview._preview_id] = preview
+        floor = self._mutation_floor
+        if floor is None or preview._mutation_base < floor:
+            self._mutation_floor = preview._mutation_base
+
+    def _remove_rollback_preview_locked(self, preview):
+        self._rollback_previews.pop(preview._preview_id, None)
+        if not self._rollback_previews:
+            self._mutation_log = []
+            self._mutation_floor = None
+            return
+        self._mutation_floor = min(
+            item._mutation_base for item in self._rollback_previews.values()
+        )
+        self._mutation_log = [
+            entry for entry in self._mutation_log
+            if entry[0] >= self._mutation_floor
+        ]
+
+    def _restore_points(self):
+        with self._lock:
+            self._check_open()
+            return self._restore_store
+
+    def create_restore_point(self, name, *args, **kwargs):
+        """Fix the current formal data under ``name``.
+
+        The restore point is a durable, self-contained snapshot of ordinary
+        put/delete data (round overrides are excluded).  The name must be new;
+        an already-used name is rejected rather than overwritten.  The snapshot
+        is written outside the catalog lock, so ordinary writes and compaction
+        can proceed while it is being taken; the result still reflects a single
+        consistent view captured when the call started.
+        """
+        name = normalize_restore_name(name)
+        with self._lock:
+            self._check_open()
+            sources = self._snapshot_sources_locked(copy_active=True)
+            store = self._restore_store
+            name, tmp_dir = store.reserve(name)
+            created_seqno = self._manifest.next_seqno - 1
+        try:
+            pairs = _formal_pairs(sources, None, None)
+            files, count = write_snapshot(
+                tmp_dir,
+                pairs,
+                block_size=self.opt.block_size,
+                target_file_size=self.opt.target_file_size,
+                bloom_fp_rate=self.opt.bloom_fp_rate,
+                avg_record_bytes=self.opt.avg_record_bytes,
+            )
+            point = store.commit(name, tmp_dir, files, count, created_seqno)
+        except BaseException:
+            store.abandon(name, tmp_dir)
+            self._release_readers(sources[3])
+            raise
+        self._release_readers(sources[3])
+        return point
+
+    # Common aliases for the creation entry point.
+    savepoint = create_restore_point
+    create_savepoint = create_restore_point
+    restore_point_create = create_restore_point
+    checkpoint = create_restore_point
+    create_checkpoint = create_restore_point
+    mark_restore_point = create_restore_point
+    register_restore_point = create_restore_point
+    snapshot_point = create_restore_point
+    create_restore_mark = create_restore_point
+
+    def restore_point(self, name):
+        """Reopen a named restore point in this process."""
+        with self._lock:
+            self._check_open()
+            return self._restore_store.get(name)
+
+    get_restore_point = restore_point
+    open_restore_point = restore_point
+    load_restore_point = restore_point
+    find_restore_point = restore_point
+    restore_point_handle = restore_point
+    savepoint_handle = restore_point
+    get_savepoint = restore_point
+    open_savepoint = restore_point
+
+    def list_restore_points(self):
+        with self._lock:
+            self._check_open()
+            return list(self._restore_store.names())
+
+    def restore_point_names(self):
+        return self.list_restore_points()
+
+    def restore_points(self):
+        return self.list_restore_points()
+
+    # ---- rollback preview / confirm -----------------------------------
+    def preview_rollback(self, name, *args, **kwargs):
+        """Diff a named restore point against the current formal data.
+
+        Accepts ``(name, lo, hi)`` positionally or keyword bounds ``lo``/``hi``
+        (``None`` is unbounded).  The returned :class:`RollbackPreview` lists
+        only keys that need to be added, replaced or deleted and is bound to
+        this database open; call :meth:`RollbackPreview.confirm` to apply it.
+        """
+        lo, hi = _parse_rollback_bounds(args, kwargs)
+        lo, hi = validate_rollback_interval(lo, hi)
+        point = self.restore_point(name)
+        with self._lock:
+            self._check_open()
+            # Capture the exact formal view and its sequence watermark under
+            # the lock; the diff itself runs outside it so ordinary reads,
+            # writes and compaction continue to complete.  The preview is
+            # registered *now*, before the diff runs, so any write that lands
+            # while the diff is in progress is tracked and reported as a
+            # conflict (its view may not be reflected in the captured sources).
+            sources = self._snapshot_sources_locked(copy_active=True)
+            base = self._manifest.next_seqno
+            preview_id = self._next_preview_id
+            self._next_preview_id += 1
+            preview = RollbackPreview(
+                self, self._db_token, point, lo, hi, sources, preview_id, base
+            )
+            self._add_rollback_preview_locked(preview)
+        try:
+            snapshot_pairs = point.iter_pairs(lo, hi)
+            current_pairs = _formal_pairs(sources, lo, hi)
+            changes = compute_changes(snapshot_pairs, current_pairs)
+        except BaseException:
+            with self._lock:
+                self._remove_rollback_preview_locked(preview)
+            self._release_readers(sources[3])
+            raise
+        preview._set_changes(changes)
+        with self._lock:
+            # A write during the diff that touched the interval invalidates
+            # this preview immediately: the diff was computed from a view that
+            # is no longer current.
+            if self._closed or (
+                self._rollback_conflict_locked(preview) is not None
+            ):
+                preview._conflicted = True
+        return preview
+
+    preview_key_range = preview_rollback
+    rollback_preview = preview_rollback
+    preview_range_rollback = preview_rollback
+    preview_restore = preview_rollback
+    plan_rollback = preview_rollback
+    prepare_rollback = preview_rollback
+    inspect_rollback = preview_rollback
+
+    def _rollback_conflict_locked(self, preview):
+        """Return the first conflicting key, or None.  Caller holds ``_lock``.
+        """
+        base = preview._mutation_base
+        for seqno, key in self._mutation_log:
+            if seqno < base:
+                continue
+            if key_in_rollback_interval(key, preview.lo, preview.hi):
+                return key
+        return None
+
+    def _discard_rollback_preview(self, preview):
+        with self._lock:
+            self._remove_rollback_preview_locked(preview)
+        preview._release_sources()
+
+    def _confirm_rollback(self, preview):
+        # A preview bound to another (or a closed) database open is rejected
+        # as unusable before anything else, even though the DB object it
+        # references may already be closed.
+        preview._ensure_confirmable(self)
+        self._check_open()
+        with self._lock:
+            self._check_open()
+            preview._ensure_confirmable(self)
+            if preview._sources is None:
+                raise RollbackPreviewError(
+                    "rollback preview has already been released"
+                )
+            if preview._conflicted:
+                raise RollbackConflictError(
+                    "rollback preview for restore point %r is stale: the "
+                    "interval [%r, %r) was written while the preview was "
+                    "being computed; take a new preview and confirm again"
+                    % (preview.name, preview.lo, preview.hi)
+                )
+            conflict_key = self._rollback_conflict_locked(preview)
+            if conflict_key is not None:
+                raise RollbackConflictError(
+                    "rollback preview for restore point %r conflicts: key %r "
+                    "in [%r, %r) changed after the preview was taken; "
+                    "take a new preview and confirm again"
+                    % (preview.name, conflict_key, preview.lo, preview.hi)
+                )
+            changes = list(preview._changes)
+            records = _rollback_records(changes)
+            if records:
+                # Assign sequence numbers in key order and write the whole
+                # rollback as ONE WAL frame: recovery applies all records or
+                # none.  The in-memory state and subscription events follow
+                # only after the frame is durable.
+                seq_start = self._manifest.next_seqno
+                bumped = []
+                for offset, (op, key, value) in enumerate(records):
+                    bumped.append((op, seq_start + offset, key, value))
+                payload = b"".join(
+                    encode(op, seqno, key, value)
+                    for op, seqno, key, value in bumped
+                )
+                self._wal.append(payload)
+                self._manifest.next_seqno = seq_start + len(bumped)
+                for op, seqno, key, value in bumped:
+                    self._active.put(key, seqno, op, value)
+                    if self._subscriptions is not None:
+                        self._subscriptions.record_commit(
+                            op, seqno, key, value
+                        )
+                # A confirmed rollback is itself a formal mutation.  It must
+                # conflict any *other* outstanding preview whose interval it
+                # touched, exactly like an ordinary write would.
+                for op, seqno, key, value in bumped:
+                    self._note_formal_mutation(key, seqno)
+            # Mark this preview used and release every bookkeeping resource
+            # before publishing the result.
+            preview._consumed = True
+            self._remove_rollback_preview_locked(preview)
+            should_compact = bool(records) and self._maybe_flush()
+        # Release the pinned readers outside the write lock.
+        preview._release_sources()
+        if should_compact:
+            self._maybe_compact()
+        return RollbackResult(preview, changes)
+
     # ---- reads ----------------------------------------------------------
     def _snapshot_sources(self):
         """Under lock, snapshot the ordered source list for reads and PIN the
@@ -1070,6 +1359,13 @@ class DB:
         with self._lock:
             if self._closed:
                 return
+            # Release any outstanding rollback previews and their pins first.
+            for preview in list(self._rollback_previews.values()):
+                preview._closed = True
+                preview._release_sources()
+            self._rollback_previews.clear()
+            self._mutation_log = []
+            self._mutation_floor = None
             # flush active memtable so all acknowledged writes are in SSTables
             self._do_flush_active()
             if self._wal is not None:
@@ -1077,6 +1373,8 @@ class DB:
             for r in self._readers.values():
                 r.close()
             self._readers.clear()
+            if self._restore_store is not None:
+                self._restore_store.close()
             if self._round_store is not None:
                 self._round_store.close()
             if self._subscriptions is not None:
@@ -1163,6 +1461,134 @@ def _scan_source_iterators(sources, lo, hi):
                 if r is not None:
                     iterators.append(r.scan(lo, hi))
     return iterators
+
+
+def _formal_pairs(sources, lo, hi):
+    """Yield the newest live formal ``(key, value)`` pairs in ``[lo, hi)``.
+
+    This is the *formal* layer only: no round overrides, tombstones removed,
+    one value per key, sorted by raw key bytes.  It is the shared view used both
+    to snapshot a restore point and to diff a rollback preview, so both sides
+    of a diff always describe the same data population.
+    """
+    for _op, _seqno, key, value in kway_merge(
+        _scan_source_iterators(sources, lo, hi), drop_tombstones=True
+    ):
+        yield key, value
+
+
+def _rollback_records(changes):
+    """Convert preview changes into ``(op, key, value)`` formal records."""
+    records = []
+    for change in changes:
+        if change.kind == "delete":
+            records.append((OP_DELETE, change.key, b""))
+        else:
+            records.append((OP_PUT, change.key, change.after))
+    return records
+
+
+_ROLLBACK_LO_KEYS = (
+    "lo", "low", "lower", "lower_bound", "lo_key", "low_key",
+    "start", "start_key", "begin", "begin_key", "from_key",
+    "range_start", "left", "min_key",
+)
+_ROLLBACK_HI_KEYS = (
+    "hi", "high", "upper", "upper_bound", "hi_key", "high_key",
+    "end", "end_key", "finish", "finish_key", "to_key",
+    "range_end", "right", "max_key",
+)
+_ROLLBACK_RANGE_KEYS = (
+    "range", "interval", "key_range", "bounds", "span", "half_open_range",
+)
+
+
+def _pair_from_interval_value(value):
+    if isinstance(value, (bytes, bytearray, memoryview, str, int)):
+        return _MISSING
+    if isinstance(value, slice):
+        return value.start, value.stop
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return value[0], value[1]
+    if isinstance(value, dict):
+        lo = hi = None
+        found = False
+        for key in _ROLLBACK_LO_KEYS:
+            if key in value:
+                lo = value[key]
+                found = True
+                break
+        for key in _ROLLBACK_HI_KEYS:
+            if key in value:
+                hi = value[key]
+                found = True
+                break
+        if found:
+            return lo, hi
+    lo = getattr(value, "lo", _MISSING)
+    hi = getattr(value, "hi", _MISSING)
+    if lo is not _MISSING and hi is not _MISSING:
+        return lo, hi
+    return _MISSING
+
+
+def _parse_rollback_bounds(args, kwargs):
+    """Parse the natural calling forms for a rollback key interval."""
+    kwargs = dict(kwargs)
+    range_value = _MISSING
+    for key in _ROLLBACK_RANGE_KEYS:
+        if key in kwargs:
+            range_value = kwargs.pop(key)
+            break
+    lo = _MISSING
+    hi = _MISSING
+    for key in _ROLLBACK_LO_KEYS:
+        if key in kwargs:
+            lo = kwargs.pop(key)
+            break
+    for key in _ROLLBACK_HI_KEYS:
+        if key in kwargs:
+            hi = kwargs.pop(key)
+            break
+    if kwargs:
+        raise TypeError(
+            "unexpected rollback keyword arguments: %s"
+            % ", ".join(sorted(kwargs))
+        )
+
+    pos = tuple(args)
+    if len(pos) == 1:
+        pair = _pair_from_interval_value(pos[0])
+        if pair is _MISSING:
+            pos_lo, pos_hi = pos[0], _MISSING
+        else:
+            pos_lo, pos_hi = pair
+    elif len(pos) == 2:
+        pos_lo, pos_hi = pos
+    elif len(pos) > 2:
+        raise TypeError(
+            "preview_rollback takes name and at most (lo, hi) positional bounds"
+        )
+    else:
+        pos_lo = pos_hi = _MISSING
+
+    if range_value is not _MISSING:
+        pair = _pair_from_interval_value(range_value)
+        if pair is _MISSING:
+            raise TypeError("rollback range must be a (lo, hi) pair")
+        if lo is _MISSING:
+            lo = pair[0]
+        if hi is _MISSING:
+            hi = pair[1]
+    if lo is _MISSING:
+        lo = pos_lo
+    if hi is _MISSING:
+        hi = pos_hi
+    if lo is _MISSING:
+        lo = None
+    if hi is _MISSING:
+        hi = None
+    return lo, hi
 
 
 def _level_find(level, key):
