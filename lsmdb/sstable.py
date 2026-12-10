@@ -24,7 +24,7 @@ import threading
 
 from .bloom import BloomFilter
 from .errors import CorruptionError
-from .record import decode, encode
+from .record import decode, decode_full, encode
 from .wal import _full_fsync
 
 MAGIC = b"LSMDBSST"
@@ -54,7 +54,7 @@ class SSTableWriter:
         self.max_key = None
         self._finalized = False
 
-    def add(self, op, seqno, key, value):
+    def add(self, op, seqno, key, value, expire_at=None):
         if self._last_key is not None and key <= self._last_key:
             raise ValueError(
                 "SSTableWriter.add requires strictly increasing keys: "
@@ -70,7 +70,7 @@ class SSTableWriter:
             self.largest_seqno = seqno
         self.num_entries += 1
 
-        rec = encode(op, seqno, key, value)
+        rec = encode(op, seqno, key, value, expire_at=expire_at)
         if self._block_first_key is None:
             self._block_first_key = key
         self._block_buf += rec
@@ -78,9 +78,13 @@ class SSTableWriter:
             self._flush_block()
 
     def add_record(self, rec_tuple):
-        """Convenience: rec_tuple = (op, seqno, key, value)."""
-        op, seqno, key, value = rec_tuple
-        self.add(op, seqno, key, value)
+        """Convenience: rec_tuple = (op, seqno, key, value[, expire_at])."""
+        if len(rec_tuple) == 5:
+            op, seqno, key, value, expire_at = rec_tuple
+            self.add(op, seqno, key, value, expire_at)
+        else:
+            op, seqno, key, value = rec_tuple
+            self.add(op, seqno, key, value)
 
     def _flush_block(self):
         if not self._block_buf:
@@ -279,7 +283,7 @@ class SSTableReader:
         pos = 0
         n = len(block)
         while pos < n:
-            op, seqno, key, value, pos = decode(block, pos)
+            op, seqno, key, value, pos = decode(block, pos)[:5]
             last_key = key
         return last_key
 
@@ -305,8 +309,22 @@ class SSTableReader:
                 hi = mid
         return result
 
+    @staticmethod
+    def _strip_expire(decoded):
+        """Normalize a 5- or 6-element decoded record to the historical
+        three-element value tuple ``(seqno, op, value)`` for point reads."""
+        if len(decoded) == 6:
+            op, seqno, _key, value, _pos, _expire = decoded
+        else:
+            op, seqno, _key, value, _pos = decoded
+        return seqno, op, value
+
     def get(self, key):
-        """Return (seqno, op, value) or None. Bloom-gated."""
+        """Return (seqno, op, value) or None. Bloom-gated.
+
+        The expiration of an expiring PUT is not part of this tuple; use
+        :meth:`get_full` when the caller (expiration cleanup) needs it.
+        """
         if self.min_key is None:
             return None
         if key < self.min_key or key > self.max_key:
@@ -321,9 +339,36 @@ class SSTableReader:
         pos = 0
         n = len(block)
         while pos < n:
-            op, seqno, k, value, pos = decode(block, pos)
+            decoded = decode(block, pos)
+            _op, _seq, k, value, pos = decoded[:5]
             if k == key:
-                return (seqno, op, value)
+                return self._strip_expire(decoded)
+            if k > key:
+                return None
+        return None
+
+    def get_full(self, key):
+        """Return (seqno, op, value, expire_at) or None. Bloom-gated.
+
+        ``expire_at`` is None for ordinary version-1 records.
+        """
+        if self.min_key is None:
+            return None
+        if key < self.min_key or key > self.max_key:
+            return None
+        if key not in self.bloom:
+            return None
+        bi = self._find_block(key)
+        if bi < 0:
+            return None
+        _, offset, length = self.index[bi]
+        block = self._read_block(offset, length)
+        pos = 0
+        n = len(block)
+        while pos < n:
+            op, seqno, k, value, pos, expire_at = decode_full(block, pos)
+            if k == key:
+                return seqno, op, value, expire_at
             if k > key:
                 return None
         return None
@@ -335,8 +380,19 @@ class SSTableReader:
             pos = 0
             n = len(block)
             while pos < n:
-                op, seqno, key, value, pos = decode(block, pos)
+                op, seqno, key, value, pos = decode(block, pos)[:5]
                 yield op, seqno, key, value
+
+    def iter_all_full(self):
+        """Yield (op, seqno, key, value, expire_at) for every record, in key
+        order.  ``expire_at`` is None for ordinary version-1 records."""
+        for _, offset, length in self.index:
+            block = self._read_block(offset, length)
+            pos = 0
+            n = len(block)
+            while pos < n:
+                op, seqno, key, value, pos, expire_at = decode_full(block, pos)
+                yield op, seqno, key, value, expire_at
 
     def scan(self, lo, hi):
         """Yield (op, seqno, key, value) for keys in [lo, hi), sorted.
@@ -361,12 +417,40 @@ class SSTableReader:
             pos = 0
             n = len(block)
             while pos < n:
-                op, seqno, key, value, pos = decode(block, pos)
+                op, seqno, key, value, pos = decode(block, pos)[:5]
                 if lo is not None and key < lo:
                     continue
                 if hi is not None and key >= hi:
                     return
                 yield op, seqno, key, value
+
+    def scan_full(self, lo, hi):
+        """Yield (op, seqno, key, value, expire_at) for keys in [lo, hi),
+        sorted.  ``expire_at`` is None for ordinary records."""
+        if not self.index:
+            return
+        # find starting block
+        if lo is None:
+            start_bi = 0
+        else:
+            start_bi = self._find_block(lo)
+            if start_bi < 0:
+                start_bi = 0
+        for bi in range(start_bi, len(self.index)):
+            first_key = self.index[bi][0]
+            if hi is not None and first_key >= hi:
+                break
+            _, offset, length = self.index[bi]
+            block = self._read_block(offset, length)
+            pos = 0
+            n = len(block)
+            while pos < n:
+                op, seqno, key, value, pos, expire_at = decode_full(block, pos)
+                if lo is not None and key < lo:
+                    continue
+                if hi is not None and key >= hi:
+                    return
+                yield op, seqno, key, value, expire_at
 
     def close(self):
         """Close the underlying fd. If reads are in flight, the physical close

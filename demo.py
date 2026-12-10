@@ -4,7 +4,8 @@
     python demo.py
 
 Shows: put/get/delete, Mapping sugar, range scan, persistence across reopen,
-forced flush + compaction, crash-style reopen, and stats.
+forced flush + compaction, crash-style reopen, stats, and expiring formal
+values with caller-driven lease cleanup.
 """
 
 import os
@@ -102,6 +103,35 @@ def main():
         print("get bulk:00012345 ->", db.get(b"bulk:00012345"))
         cnt2 = sum(1 for _ in db.scan(b"bulk:", b"bulk;"))
         print("live keys after reopen:", cnt2, "(matches:", cnt2 == cnt, ")")
+        db.close()
+
+        section("9. Expiring formal values (device leases)")
+        db = lsmdb.open(path)
+        sub = db.subscribe("leases", b"device:", b"device;")
+        # absolute expiration instants; the engine has no clock of its own
+        db.put_expiring(b"device:alpha", b"registration-a", expire_at=100)
+        db.put_expiring(b"device:beta", b"registration-b", expire_at=200)
+        db.put(b"device:gamma", b"permanent")
+        print("expiry alpha ->", db.get_expiry(b"device:alpha"))
+        print("sweep at 99   ->", db.expire_due(99), "(nothing due yet)")
+        print("sweep at 100  ->", db.expire_due(100), "(alpha is due)")
+        print("get alpha     ->", db.get(b"device:alpha"))
+        # renew beta past the old instant; the old lease cannot delete it
+        db.renew(b"device:beta", b"registration-b2", expire_at=500)
+        print("sweep at 200  ->", db.expire_due(200), "(renewed beta survives)")
+        print("get beta      ->", db.get(b"device:beta"))
+        # a plain write removes the expiration entirely
+        db.put_expiring(b"device:gamma", b"temp", expire_at=300)
+        db.put(b"device:gamma", b"permanent-again")
+        print("expiry gamma  ->", db.get_expiry(b"device:gamma"), "(plain write cleared it)")
+        print("sweep at 400  ->", db.expire_due(400), "(gamma no longer expires)")
+        print("get gamma     ->", db.get(b"device:gamma"))
+        print("sweep at 500  ->", db.expire_due(500), "(beta reaches its new lease)")
+        print("get beta      ->", db.get(b"device:beta"))
+        events = [(r.key.decode(), r.kind) for r in sub.fetch(64)]
+        print("subscription events:")
+        for key, kind in events:
+            print("    ", key, kind)
         db.close()
 
         print("\nDEMO COMPLETE — all operations behaved correctly.")

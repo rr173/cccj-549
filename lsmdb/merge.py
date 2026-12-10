@@ -1,16 +1,28 @@
 """Heap-based k-way merge with seqno dedup ("latest wins").
 
-Each input iterator yields records (op, seqno, key, value) in key order.
+Each input iterator yields records in key order.  Two record shapes are
+accepted and may be mixed within one merge:
+
+* the historical four-element record ``(op, seqno, key, value)``;
+* the five-element record ``(op, seqno, key, value, expire_at)`` used when an
+  expiration has to survive compaction (``expire_at`` is None for an ordinary
+  record inside that shape).
+
 ``kway_merge`` yields exactly one record per distinct key — the one with the
-highest seqno across all inputs. With ``drop_tombstones=True`` (used only for
-bottom-level compaction, where no older data can exist below) a kept DELETE is
-not emitted at all.
+highest seqno across all inputs — preserving that winning record's exact
+shape.  With ``drop_tombstones=True`` (used only for bottom-level compaction,
+where no older data can exist below) a kept DELETE is not emitted at all.
 
 Memory is O(#sources): only one record per input lives on the heap, so
 arbitrarily large files stream through.
 """
 
 import heapq
+
+
+def _record_parts(rec):
+    """Return (op, seqno, key, value) regardless of the record shape."""
+    return rec[0], rec[1], rec[2], rec[3]
 
 
 def kway_merge(iterators, drop_tombstones=False):
@@ -28,7 +40,7 @@ def kway_merge(iterators, drop_tombstones=False):
             rec = next(it)
         except StopIteration:
             continue
-        op, seqno, key, value = rec
+        op, seqno, key, value = _record_parts(rec)
         heap.append((key, -seqno, counter, rec, it))
         counter += 1
     heapq.heapify(heap)

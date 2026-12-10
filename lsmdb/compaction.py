@@ -99,12 +99,13 @@ def execute_merge(dir_path, input_metas, alloc_id, target_file_size,
         for m in input_metas:
             readers.append(SSTableReader(_sst_path(dir_path, m.id)))
         merged = kway_merge(
-            [r.iter_all() for r in readers], drop_tombstones=drop_tombstones
+            [r.iter_all_full() for r in readers], drop_tombstones=drop_tombstones
         )
-        for op, seqno, key, value in merged:
+        for rec in merged:
+            op, seqno, key, value, expire_at = rec
             if writer is None:
                 start_writer()
-            writer.add(op, seqno, key, value)
+            writer.add(op, seqno, key, value, expire_at)
             bloom.add(key)
             if cur_min is None:
                 cur_min = key

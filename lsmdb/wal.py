@@ -77,18 +77,22 @@ class WALReader:
         self.path = path
 
     def __iter__(self):
-        """Yield (op, seqno, key, value) for each good frame.
+        """Yield (op, seqno, key, value[, expire_at]) for each good frame.
 
         A frame normally carries exactly one logical record, but it may carry
         several concatenated records.  A multi-record frame is the atomic
-        commit unit used by key-range rollback: either every record in the
-        frame is replayed or, on a torn/invalid frame, none of them is.
+        replay unit.  The all-or-nothing contract applies to the whole frame:
+        either every record in the frame is replayed or, on a torn/invalid
+        frame, none of them is.
+
+        Ordinary records are yielded as the four-element form; an expiring
+        PUT is yielded as five elements with its absolute expiration last.
 
         Stops at the first short/corrupt frame. After iteration,
         ``self.good_offset`` holds the byte offset just past the last good
         frame (== where the file should be truncated).
         """
-        from .record import decode
+        from .record import decode_full
 
         self.good_offset = 0
         with open(self.path, "rb") as f:
@@ -113,8 +117,13 @@ class WALReader:
             offset = 0
             try:
                 while offset < len(payload):
-                    op, seqno, key, value, offset = decode(payload, offset)
-                    records.append((op, seqno, key, value))
+                    op, seqno, key, value, offset, expire_at = decode_full(
+                        payload, offset
+                    )
+                    if expire_at is None:
+                        records.append((op, seqno, key, value))
+                    else:
+                        records.append((op, seqno, key, value, expire_at))
             except ValueError:
                 break
             if not records:

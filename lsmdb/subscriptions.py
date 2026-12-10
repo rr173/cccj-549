@@ -59,6 +59,13 @@ FRAME_HEADER_SIZE = _FRAME_HEADER.size
 _EVENT_HEADER = struct.Struct("<QQBII")
 EVENT_HEADER_SIZE = _EVENT_HEADER.size
 
+# An expiring PUT adds an expire_at:Q field at the END of the event body, so
+# version-1 event segments on disk keep their exact original layout.  A
+# complete frame is self-describing: after the fixed header, a v1 body's
+# remaining length is exactly klen+vlen while a v2 body has exactly eight more
+# bytes.  The fixed tag word below only documents the on-wire distinction.
+_EVENT_EXPIRE_SIZE = 8
+
 # Keep one event segment around roughly 1 MiB.  A lagging subscription with
 # one large unacknowledged batch may exceed this because values are not split,
 # but ordinary retained tail space stays bounded.
@@ -209,15 +216,17 @@ class ChangeRecord(tuple):
     * ``record.kind`` / ``record.operation`` (``"put"``/``"delete"``)
     * ``record.key`` / ``record.value``
     * ``record.seqno`` (engine-wide commit sequence)
+    * ``record.expire_at`` (absolute expiration of an expiring PUT, else None)
     """
 
-    def __new__(cls, position, op, key, value, seqno=None):
+    def __new__(cls, position, op, key, value, seqno=None, expire_at=None):
         obj = tuple.__new__(cls, (position, op, key, value))
         obj._position = position
         obj._seqno = seqno
         obj._op = op
         obj._key = key
         obj._value = value
+        obj._expire_at = expire_at
         return obj
 
     @property
@@ -306,6 +315,19 @@ class ChangeRecord(tuple):
     def payload(self):
         return self._value
 
+    @property
+    def expire_at(self):
+        """Absolute expiration of this PUT, or None for a non-expiring record."""
+        return self._expire_at
+
+    @property
+    def expires_at(self):
+        return self._expire_at
+
+    @property
+    def expiry(self):
+        return self._expire_at
+
     def as_dict(self):
         return {
             "position": self._position,
@@ -314,6 +336,7 @@ class ChangeRecord(tuple):
             "kind": self.kind,
             "key": self._key,
             "value": self._value,
+            "expire_at": self._expire_at,
         }
 
     def __getitem__(self, item):
@@ -334,6 +357,9 @@ class ChangeRecord(tuple):
                 "v": self._value,
                 "payload": self._value,
                 "data": self._value,
+                "expire_at": self._expire_at,
+                "expires_at": self._expire_at,
+                "expiry": self._expire_at,
             }
             if item in aliases:
                 return aliases[item]
@@ -351,7 +377,8 @@ class ChangeRecord(tuple):
             return default
 
     def keys(self):
-        return ("position", "seqno", "op", "kind", "key", "value")
+        return ("position", "seqno", "op", "kind", "key", "value",
+                "expire_at")
 
     def items(self):
         return tuple((key, self[key]) for key in self.keys())
@@ -374,22 +401,40 @@ class ChangeRecord(tuple):
 
 
 def make_change_record(subscription_name, event):
-    ordinal, seqno, op, key, value = event
+    ordinal, seqno, op, key, value = event[:5]
+    expire_at = event[5] if len(event) > 5 else None
     op_value = ChangeOp(op, "put" if op == OP_PUT else "delete")
     position = SubscriptionPosition(
         ordinal, subscription=subscription_name, sequence=seqno
     )
-    return ChangeRecord(position, op_value, key, value, seqno=seqno)
+    return ChangeRecord(
+        position, op_value, key, value, seqno=seqno, expire_at=expire_at
+    )
 
 
-def encode_event(ordinal, seqno, op, key, value):
-    return _EVENT_HEADER.pack(
-        ordinal, seqno, op, len(key), len(value)
-    ) + key + value
+def encode_event(ordinal, seqno, op, key, value, expire_at=None):
+    if expire_at is None:
+        return _EVENT_HEADER.pack(
+            ordinal, seqno, op, len(key), len(value)
+        ) + key + value
+    # Expiring event: same fixed header, with expire_at appended after the
+    # key/value body.  The fixed header is byte-identical to v1, and the
+    # eight trailing bytes mark the frame unambiguously at decode time.
+    return (
+        _EVENT_HEADER.pack(ordinal, seqno, op, len(key), len(value))
+        + key
+        + value
+        + struct.pack("<Q", int(expire_at))
+    )
 
 
 def decode_event(payload):
-    """Decode one event payload. Raises ValueError on a torn/malformed frame."""
+    """Decode one event payload. Raises ValueError on a torn/malformed frame.
+
+    Returns the five-element form
+    ``(ordinal, seqno, op, key, value)`` for ordinary events and the
+    six-element form with ``expire_at`` last for expiring PUT events.
+    """
     if len(payload) < EVENT_HEADER_SIZE:
         raise ValueError("short subscription event header")
     ordinal, seqno, op, klen, vlen = _EVENT_HEADER.unpack_from(payload, 0)
@@ -401,9 +446,14 @@ def decode_event(payload):
     value = bytes(payload[pos + klen:end])
     if op not in (OP_PUT, OP_DELETE):
         raise ValueError("bad subscription op byte %r" % (op,))
-    if pos + klen + vlen != len(payload):
-        raise ValueError("trailing bytes in subscription event")
-    return ordinal, seqno, op, key, value
+    if end == len(payload):
+        return ordinal, seqno, op, key, value
+    if len(payload) - end == _EVENT_EXPIRE_SIZE:
+        if op != OP_PUT:
+            raise ValueError("expiration is only valid on a put event")
+        (expire_at,) = struct.unpack_from("<Q", payload, end)
+        return ordinal, seqno, op, key, value, expire_at
+    raise ValueError("trailing bytes in subscription event")
 
 
 def encode_frame(payload):
@@ -603,7 +653,7 @@ class EventQueue:
                 raise OSError("short write to subscription event segment")
             view = view[written:]
 
-    def append(self, ordinal, seqno, op, key, value):
+    def append(self, ordinal, seqno, op, key, value, expire_at=None):
         if self._fd is None or self._current_path is None:
             segment = self._start_segment()
         elif self._size >= self.target_bytes:
@@ -612,7 +662,7 @@ class EventQueue:
         else:
             segment = self.segments[-1]
 
-        payload = encode_event(ordinal, seqno, op, key, value)
+        payload = encode_event(ordinal, seqno, op, key, value, expire_at)
         frame = encode_frame(payload)
         self._write_all(self._fd, frame)
         # Data is flushed at segment rotation and at database flush/recovery
@@ -841,7 +891,7 @@ class SubscriptionManager:
             for runtime in self._runtimes.values():
                 runtime.queue.flush()
 
-    def record_commit(self, op, seqno, key, value):
+    def record_commit(self, op, seqno, key, value, expire_at=None):
         """Route one committed formal mutation to every matching subscription."""
         if not self._runtimes:
             return
@@ -853,10 +903,12 @@ class SubscriptionManager:
                 if seqno < state.created_seq:
                     continue
                 ordinal = runtime.next_ordinal
-                runtime.queue.append(ordinal, seqno, op, key, value)
+                runtime.queue.append(
+                    ordinal, seqno, op, key, value, expire_at
+                )
                 runtime.next_ordinal = ordinal + 1
 
-    def recover_committed(self, op, seqno, key, value):
+    def recover_committed(self, op, seqno, key, value, expire_at=None):
         """Reconcile subscription queues with records replayed from a WAL."""
         with self._lock:
             for runtime in self._runtimes.values():
@@ -875,7 +927,9 @@ class SubscriptionManager:
                     runtime.queue.max_ordinal() + 1,
                     state.ack_position + 1,
                 )
-                runtime.queue.append(ordinal, seqno, op, key, value)
+                runtime.queue.append(
+                    ordinal, seqno, op, key, value, expire_at
+                )
                 runtime.next_ordinal = ordinal + 1
 
     def fetch(self, name, limit):

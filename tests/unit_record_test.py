@@ -9,7 +9,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lsmdb.record import (  # noqa: E402
     OP_DELETE,
     OP_PUT,
+    OP_PUT_EXPIRE,
     decode,
+    decode_full,
     encode,
     encoded_size,
 )
@@ -25,11 +27,62 @@ def test_roundtrip_basic():
     assert pos == len(buf)
 
 
-def test_delete_forces_empty_value():
-    buf = encode(OP_DELETE, 7, b"k", b"should-be-dropped")
-    op, seqno, key, value, _ = decode(buf, 0)
-    assert op == OP_DELETE
-    assert value == b""
+def test_expiring_put_roundtrip():
+    buf = encode(OP_PUT, 7, b"key", b"value", expire_at=123456789)
+    # six-element form on the expiring path, wire op normalized to OP_PUT
+    op, seqno, key, value, pos, expire_at = decode(buf, 0)
+    assert (op, seqno, key, value, expire_at) == (
+        OP_PUT, 7, b"key", b"value", 123456789
+    )
+    assert pos == len(buf)
+    # decode_full always gives the six-element form
+    assert decode_full(buf, 0) == (
+        OP_PUT, 7, b"key", b"value", len(buf), 123456789
+    )
+    assert decode_full(encode(OP_PUT, 1, b"k", b"v"), 0)[5] is None
+    # the wire marker is present in the raw header but hidden from callers
+    assert buf[0] == OP_PUT_EXPIRE
+
+
+def test_delete_never_carries_expiration():
+    buf = encode(OP_DELETE, 7, b"k", b"should-be-dropped", expire_at=99)
+    decoded = decode(buf, 0)
+    assert len(decoded) == 5  # ordinary v1 shape, no expire field
+    op, seqno, key, value, _ = decoded
+    assert op == OP_DELETE and value == b""
+
+
+def test_expiring_concatenated_records_are_self_describing():
+    # mixed v1/v2 records inside one WAL-style frame must parse unambiguously
+    payload = b"".join([
+        encode(OP_PUT, 1, b"a", b"1"),
+        encode(OP_PUT, 2, b"b", b"2", expire_at=50),
+        encode(OP_DELETE, 3, b"c"),
+        encode(OP_PUT, 4, b"d", b"4", expire_at=0),
+    ])
+    pos = 0
+    got = []
+    while pos < len(payload):
+        rec = decode(payload, pos)
+        got.append(rec)
+        pos = rec[4]
+    assert got == [
+        (OP_PUT, 1, b"a", b"1", 19),
+        (OP_PUT, 2, b"b", b"2", 46, 50),
+        (OP_DELETE, 3, b"c", b"", 64),
+        (OP_PUT, 4, b"d", b"4", 91, 0),
+    ]
+
+
+def test_expire_at_validation():
+    import pytest
+    for bad in (-1, 1.5, "10", True, None):
+        if bad is None:
+            continue  # None means "no expiration" and is legal
+        with pytest.raises((TypeError, ValueError)):
+            encode(OP_PUT, 1, b"k", b"v", expire_at=bad)
+    with pytest.raises(ValueError):
+        encode(OP_PUT, 1, b"k", b"v", expire_at=2 ** 64)
 
 
 def test_empty_key_and_value():

@@ -51,6 +51,17 @@ reverting only that interval::
                                      # raises RollbackConflictError instead
     assert db.get(b"dev-05") == b"good"
 
+Formal values can also carry an absolute expiration instant (a device lease).
+Nothing is removed on a timer; an explicit sweep at a caller-supplied instant
+deletes the due values as ordinary formal deletes, and a renewal that lands
+after the sweep selected an old lease is never deleted::
+
+    db.put_expiring(b"dev-09", b"registration", expire_at=1000)
+    db.renew(b"dev-09", b"renewed", expire_at=5000)
+    db.expire_due(2000)              # -> []  (the renewed lease survives)
+    db.get_expiry(b"dev-09")         # -> 5000
+    db.expire_due(5000)              # -> [b"dev-09"]; emits a formal delete
+
 Quick start::
 
     import lsmdb

@@ -73,11 +73,17 @@ All integers little-endian; CRC32 per WAL frame for corruption detection.
 
 **Logical record** (the shared unit used by the WAL, memtable encode, and
 SSTable — one serialization path, so there is no chance of two encoders
-disagreeing):
+disagreeing).  Two self-describing wire versions share their leading bytes:
 
 ```
-op:1  seqno:8  klen:4  vlen:4  key:klen  value:vlen
+v1: op:1  seqno:8  klen:4  vlen:4  key:klen  value:vlen
+v2: op:1  seqno:8  klen:4  vlen:4  expire_at:8  key:klen  value:vlen
 ```
+
+`op` is `0`=PUT or `1`=DELETE for v1; v2 uses wire marker `2` for a PUT that
+carries the absolute `expire_at`, which the decoder normalizes back to an
+ordinary PUT with a separate expiration field.  Old v1 records are untouched,
+so databases written by earlier versions open without migration.
 
 **WAL frame** (`wal_*.log`, append-only):
 
@@ -158,6 +164,13 @@ db.delete(key)            # tombstone
 db.scan(lo, hi)           # yields (key, value), sorted, [lo, hi), streaming
 db.items() / db.keys()    # full iteration
 
+# Formal values can carry an absolute expiration instant (device leases).
+db.put_expiring(key, value, expire_at=1_700_000_000)  # or db.put(..., expire_at=...)
+db.renew(key, new_value, expire_at=1_700_003_600)     # replace value + expiry
+db.touch_expiry(key, expire_at)                       # keep value, replace expiry
+db.get_expiry(key)                                     # -> int | None
+db.expire_due(now)                                     # sweep values with expire_at <= now
+
 db[key]; db[key] = v; del db[key]; key in db   # Mapping sugar
 db.flush()                # force memtable -> SSTable (test/ops hook)
 db.compact()              # force full compaction
@@ -167,6 +180,77 @@ db.close()                # flush + fsync + release directory lock
 with lsmdb.open(path) as db:   # context manager
     ...
 ```
+
+### Expiring formal values and lease cleanup
+
+Device registrations can be leased for a fixed term.  A formal `put` can carry
+an **absolute expiration instant** (`expire_at`, a non-negative integer whose
+units and epoch are defined by the caller — the engine has no clock of its
+own).  The value is stored through the normal durable WAL/SSTable path; nothing
+is removed automatically.  An explicit sweep at a caller-supplied instant
+deletes exactly the values whose expiration has been reached, and each removal
+is an ordinary formal delete.
+
+```python
+import lsmdb
+
+db = lsmdb.open("/tmp/devices-db")
+sub = db.subscribe("inspector", b"device:", b"device;")
+
+# Write a registration that expires at an absolute instant.
+db.put_expiring(b"device:alpha", b"registration-a", expire_at=1000)
+db.put(b"device:beta", b"registration-b", expire_at=2000)   # kwarg form
+db.put(b"device:gamma", b"permanent")                       # no expiration
+
+db.get_expiry(b"device:alpha")        # -> 1000
+db.get_expiry(b"device:gamma")        # -> None (ordinary value)
+
+# Cleanup uses the caller's clock and only touches expire_at <= now.
+db.expire_due(999)                    # -> []           (nothing due yet)
+db.expire_due(1000)                   # -> [b"device:alpha"]
+db.get(b"device:alpha")               # -> None         (gone from point reads)
+dict(db.scan(b"device:", b"device;")) # alpha is absent from scans too
+
+# Renewing a lease replaces both the value and its expiration.
+db.renew(b"device:beta", b"registration-b2", expire_at=5000)
+db.expire_due(2000)                   # -> []  (the old expiry cannot delete the renewal)
+
+# A plain write removes the expiration; an ordinary delete is unchanged.
+db.put(b"device:gamma", b"still-permanent")
+db.get_expiry(b"device:gamma")        # -> None
+```
+
+Semantics:
+
+- **Explicit, caller-driven cleanup.** Passing time changes nothing on its own;
+  `expire_due(now)` (aliases include `purge_expired`, `sweep_expired`,
+  `cleanup_expired`, `reap`) performs the work and only processes records with
+  `expire_at <= now`.  An optional `lo`/`hi` restricts the sweep to a half-open
+  byte interval.  The call returns the keys it actually removed and is safe to
+  repeat.
+- **Expiration is metadata on a formal PUT.** It is stored in the record itself
+  (a self-describing wire extension that leaves every old-format record byte
+  for byte compatible), survives flush and compaction, and is visible via
+  `get_expiry`.  A later ordinary `put` (no `expire_at`) overwrites the value
+  *and clears the expiration*, so it never expires; a `delete` behaves exactly
+  as before.
+- **Renewal vs. sweep safety.** The sweep snapshots its candidate keys without
+  blocking writes, then re-validates each key under the catalog lock immediately
+  before deleting.  If a lease was renewed (or plainly overwritten, or deleted)
+  after the candidate scan, the current record no longer matches and is kept: an
+  old lease term can never delete a renewed value nor emit a deletion event for
+  it.  Values with no later renewal are cleaned normally.
+- **Subscriptions observe a formal delete.** Each swept value produces exactly
+  one ordinary `delete` event in every matching range subscription, with the
+  same ordering, durability and crash-reconciliation guarantees as a manual
+  delete.  Expiring `put` events carry their `expire_at` on the delivered
+  record (`record.expire_at`).
+- **Crash consistency.** Sweep deletes go through the standard WAL frame, so a
+  process killed mid-sweep leaves a valid *prefix* of the cleanup applied: every
+  acknowledged delete is present in both the LSM data and the subscription
+  queue — the two can never disagree — and reopening plus another
+  `expire_due(now)` finishes the remainder.  Confirmed deletes never resurrect.
+- Existing databases open unchanged, and all previous APIs keep working.
 
 ### Sampling rounds and temporary overrides
 

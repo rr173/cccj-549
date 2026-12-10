@@ -85,6 +85,17 @@ class Options:
 _MISSING = object()
 
 
+def _validate_expire_at(expire_at):
+    """Validate an absolute expiration instant (non-negative integer)."""
+    if isinstance(expire_at, bool) or not isinstance(expire_at, int):
+        raise TypeError("expire_at must be an integer")
+    if expire_at < 0:
+        raise ValueError("expire_at must be a non-negative integer")
+    if expire_at > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("expire_at does not fit in uint64")
+    return expire_at
+
+
 class _RoundInt(int):
     """Integer round value that also supports the method-style ``db.round()``.
 
@@ -423,14 +434,19 @@ class DB:
         for wid, name in live_wals:  # oldest -> newest live WAL
             path = os.path.join(self.path, name)
             reader = WALReader(path)
-            for op, seqno, key, value in reader:
+            for record in reader:
+                if len(record) == 5:
+                    op, seqno, key, value, expire_at = record
+                else:
+                    op, seqno, key, value = record
+                    expire_at = None
                 any_records = True
-                recovered.put(key, seqno, op, value)
+                recovered.put(key, seqno, op, value, expire_at)
                 if seqno > max_seq:
                     max_seq = seqno
                 if self._subscriptions is not None:
                     self._subscriptions.recover_committed(
-                        op, seqno, key, value
+                        op, seqno, key, value, expire_at
                     )
             # truncate torn tail so future appends stay clean
             try:
@@ -489,8 +505,8 @@ class DB:
         seqlo = seqhi = None
         min_key = max_key = None
         n = 0
-        for op, seqno, key, value in memtable.scan_all():
-            writer.add(op, seqno, key, value)
+        for op, seqno, key, value, expire_at in memtable.scan_all():
+            writer.add(op, seqno, key, value, expire_at)
             bloom.add(key)
             if min_key is None:
                 min_key = key
@@ -740,25 +756,109 @@ class DB:
         )
 
     # ---- writes ---------------------------------------------------------
-    def put(self, key, value):
+    _EXPIRE_KW = ("expire_at", "expires_at", "expiry", "expiration")
+
+    def _commit_formal(self, key, op, value, expire_at=None):
+        """Append one formal mutation to the WAL, memtable and subscriptions.
+
+        Caller holds ``_lock``.  A non-None ``expire_at`` is only valid for a
+        PUT and records the absolute expiration instant on the value.  The WAL
+        frame is fsync'ed (when ``sync=True``) before the in-memory state and
+        subscription queues observe the record, so acknowledgement implies
+        durability.
+        """
+        seqno = self._manifest.alloc_seqno()
+        rec = encode(op, seqno, key, value, expire_at=expire_at)
+        self._wal.append(rec)  # durable on return when sync=True
+        self._active.put(key, seqno, op, value, expire_at)
+        if self._subscriptions is not None:
+            self._subscriptions.record_commit(
+                op, seqno, key, value, expire_at
+            )
+        self._note_formal_mutation(key)
+        return self._maybe_flush()
+
+    def put(self, key, value, expire_at=None, **kwargs):
         if not isinstance(key, (bytes, bytearray)):
             raise TypeError("key must be bytes")
         if not isinstance(value, (bytes, bytearray)):
             raise TypeError("value must be bytes")
         key, value = bytes(key), bytes(value)
+        for name in self._EXPIRE_KW:
+            if name in kwargs:
+                if expire_at is not None:
+                    raise TypeError(
+                        "expiration supplied more than once"
+                    )
+                expire_at = kwargs.pop(name)
+        if kwargs:
+            raise TypeError(
+                "unexpected put keyword arguments: %s"
+                % ", ".join(sorted(kwargs))
+            )
+        if expire_at is not None:
+            _validate_expire_at(expire_at)
         should_compact = False
         with self._lock:
             self._check_open()
-            seqno = self._manifest.alloc_seqno()
-            rec = encode(OP_PUT, seqno, key, value)
-            self._wal.append(rec)  # durable on return when sync=True
-            self._active.put(key, seqno, OP_PUT, value)
-            if self._subscriptions is not None:
-                self._subscriptions.record_commit(
-                    OP_PUT, seqno, key, value
-                )
-            self._note_formal_mutation(key)
-            should_compact = self._maybe_flush()
+            should_compact = self._commit_formal(
+                key, OP_PUT, value, expire_at
+            )
+        if should_compact:
+            self._maybe_compact()
+
+    def put_expiring(self, key, value, expire_at):
+        """Write a formal value that expires at the absolute instant
+        ``expire_at`` (a non-negative integer timestamp; its units and epoch
+        are defined by the caller).
+
+        A later ordinary :meth:`put` (``expire_at=None``) or :meth:`delete`
+        replaces this record and removes the expiration; another expiring put
+        replaces both the value and the expiration, which is how a lease is
+        renewed.  Nothing is removed automatically — :meth:`expire_due` (or
+        one of its aliases) performs the cleanup at a caller-chosen instant.
+        """
+        self.put(key, value, expire_at=expire_at)
+
+    def renew(self, key, value, expire_at):
+        """Renew a lease: replace the current value and its expiration.
+
+        Equivalent to :meth:`put_expiring`; the distinct name documents the
+        lease-renewal intent.  Expiration cleanup that already selected the
+        previous record before this call returns will not delete the renewed
+        value nor emit a deletion event for it.
+        """
+        self.put(key, value, expire_at=expire_at)
+
+    def touch_expiry(self, key, expire_at, value=_MISSING):
+        """Replace only the expiration of an existing formal value.
+
+        The stored value is preserved unless ``value`` is supplied, in which
+        case it is replaced as well.  Raises :class:`KeyError` when the key
+        has no current formal value (an absent key or a tombstone cannot be
+        renewed).
+        """
+        if not isinstance(key, (bytes, bytearray)):
+            raise TypeError("key must be bytes")
+        key = bytes(key)
+        _validate_expire_at(expire_at)
+        with self._lock:
+            self._check_open()
+            current = self._lookup_full_locked(key)
+            if current is None:
+                raise KeyError(key)
+            seqno, op, current_value, _old_expire = current
+            if op == OP_DELETE:
+                raise KeyError(key)
+            if value is _MISSING:
+                value = current_value
+            elif not isinstance(value, (bytes, bytearray)):
+                raise TypeError("value must be bytes")
+            else:
+                value = bytes(value)
+            should_compact = self._commit_formal(
+                key, OP_PUT, value, expire_at
+            )
         if should_compact:
             self._maybe_compact()
 
@@ -769,18 +869,122 @@ class DB:
         should_compact = False
         with self._lock:
             self._check_open()
-            seqno = self._manifest.alloc_seqno()
-            rec = encode(OP_DELETE, seqno, key, b"")
-            self._wal.append(rec)
-            self._active.put(key, seqno, OP_DELETE, b"")
-            if self._subscriptions is not None:
-                self._subscriptions.record_commit(
-                    OP_DELETE, seqno, key, b""
-                )
-            self._note_formal_mutation(key)
-            should_compact = self._maybe_flush()
+            should_compact = self._commit_formal(key, OP_DELETE, b"")
         if should_compact:
             self._maybe_compact()
+
+    # ---- expiration / lease cleanup ------------------------------------
+    def _lookup_full_locked(self, key):
+        """Return the newest (seqno, op, value, expire_at) for ``key``.
+
+        Caller holds ``_lock``.  Builds a pinned source snapshot internally
+        and releases it before returning, so no reader pins leak.
+        """
+        sources = self._snapshot_sources_locked(copy_active=False)
+        try:
+            return _get_full_from_sources(sources, key)
+        finally:
+            self._release_readers(sources[3])
+
+    def get_expiry(self, key):
+        """Return the absolute expiration instant stored for ``key``.
+
+        Returns None when the key is absent, is a tombstone, or holds an
+        ordinary value without an expiration.
+        """
+        if not isinstance(key, (bytes, bytearray)):
+            raise TypeError("key must be bytes")
+        key = bytes(key)
+        with self._lock:
+            self._check_open()
+            hit = self._lookup_full_locked(key)
+        if hit is None:
+            return None
+        _seqno, op, _value, expire_at = hit
+        if op == OP_DELETE:
+            return None
+        return expire_at
+
+    def expire_due(self, now, lo=None, hi=None):
+        """Delete every formal value whose expiration is ``<= now``.
+
+        ``now`` is an absolute instant supplied by the caller; the engine has
+        no clock of its own and only processes records whose stored
+        ``expire_at`` is at or below it.  Bounds ``lo``/``hi`` optionally
+        restrict cleanup to a half-open byte interval (same convention as
+        :meth:`scan`).  Each still-expired value is removed through the
+        ordinary formal write path, so the removal:
+
+        * disappears from point reads, scans and the reopened database;
+        * produces exactly one formal DELETE in matching change subscriptions
+          (with the same reconciliation/durability guarantees as a manual
+          delete);
+        * is decided per key under the catalog lock, so a lease renewed after
+          the scan selected the old value is never deleted and emits no
+          deletion event.
+
+        Returns a list of the keys actually removed.  The operation is
+        crash-safe at the WAL-frame level: a process killed mid-cleanup leaves
+        a valid prefix of the cleanup applied, with data and subscription
+        records always agreeing (both derive from the same durable frame),
+        and a later ``expire_due`` call finishes the remaining keys.
+        """
+        now = _validate_expire_at(now)
+        if lo is not None:
+            lo = bytes(lo)
+        if hi is not None:
+            hi = bytes(hi)
+
+        # Snapshot the candidate set OUTSIDE the write lock.  Reads are
+        # lock-light; ordinary writes, renewals and compaction can proceed
+        # while the (potentially large) scan runs.  Every candidate is
+        # re-validated under the lock before anything is deleted, so a renewal
+        # that landed in between is observed and the new value is preserved.
+        with self._lock:
+            self._check_open()
+            sources = self._snapshot_sources_locked(copy_active=False)
+        try:
+            candidates = []
+            for op, _seqno, key, _value, expire_at in kway_merge(
+                _scan_full_source_iterators(sources, lo, hi),
+                drop_tombstones=False,
+            ):
+                if op == OP_PUT and expire_at is not None and expire_at <= now:
+                    candidates.append(key)
+        finally:
+            self._release_readers(sources[3])
+
+        removed = []
+        should_compact = False
+        for key in candidates:
+            with self._lock:
+                self._check_open()
+                # Re-check the CURRENT record: the snapshot candidate may have
+                # been renewed (new expire_at), overwritten by an ordinary put
+                # (no expiration) or manually deleted while the scan ran.  Only
+                # a value that is still a PUT still expiring at or before now
+                # may be removed.
+                hit = self._lookup_full_locked(key)
+                if hit is None:
+                    continue
+                _seqno, op, _value, expire_at = hit
+                if op != OP_PUT or expire_at is None or expire_at > now:
+                    continue
+                if self._commit_formal(key, OP_DELETE, b""):
+                    should_compact = True
+                removed.append(key)
+        if should_compact:
+            self._maybe_compact()
+        return removed
+
+    # aliases for the cleanup entry point
+    purge_expired = expire_due
+    cleanup_expired = expire_due
+    expire_keys = expire_due
+    sweep_expired = expire_due
+    remove_expired = expire_due
+    delete_expired = expire_due
+    expire = expire_due
 
     # ---- sampling rounds and temporary overrides -----------------------
     @property
@@ -1222,8 +1426,7 @@ class DB:
                     if self._subscriptions is not None:
                         self._subscriptions.record_commit(
                             op, seqno, key, value
-                        )
-                # A confirmed rollback is itself a formal mutation.  It must
+                        )                # A confirmed rollback is itself a formal mutation.  It must
                 # conflict any *other* outstanding preview whose interval it
                 # touched, exactly like an ordinary write would.
                 for op, seqno, key, value in bumped:
@@ -1395,14 +1598,27 @@ class DB:
 def _mem_scan(mem, lo, hi):
     """Yield (op, seqno, key, value) from a memtable in [lo, hi)."""
     if lo is None and hi is None:
-        for key, (seqno, op, value) in mem:
+        for key, (seqno, op, value, _expire) in mem:
             yield op, seqno, key, value
     else:
-        for key, (seqno, op, value) in mem.range(
+        for key, (seqno, op, value, _expire) in mem.range(
             lo if lo is not None else b"",
             hi if hi is not None else None,
         ):
             yield op, seqno, key, value
+
+
+def _mem_scan_full(mem, lo, hi):
+    """Yield (op, seqno, key, value, expire_at) from a memtable in [lo, hi)."""
+    if lo is None and hi is None:
+        for key, (seqno, op, value, expire_at) in mem:
+            yield op, seqno, key, value, expire_at
+    else:
+        for key, (seqno, op, value, expire_at) in mem.range(
+            lo if lo is not None else b"",
+            hi if hi is not None else None,
+        ):
+            yield op, seqno, key, value, expire_at
 
 
 def _get_from_sources(sources, key, default):
@@ -1413,7 +1629,7 @@ def _get_from_sources(sources, key, default):
     for mem in mems:
         hit = mem.get(key)
         if hit is not None:
-            _seqno, op, value = hit
+            _seqno, op, value, _expire = hit
             return default if op == OP_DELETE else value
 
     # 2) L0 newest -> oldest (overlapping)
@@ -1442,6 +1658,43 @@ def _get_from_sources(sources, key, default):
     return default
 
 
+def _get_full_from_sources(sources, key):
+    """Point-read the newest formal record including its expiration.
+
+    Returns ``(seqno, op, value, expire_at)`` or None when no record exists.
+    A surviving DELETE is returned as ``op == OP_DELETE`` (value b"",
+    expire_at None).
+    """
+    mems, l0, levels, readers = sources
+
+    for mem in mems:
+        hit = mem.get(key)
+        if hit is not None:
+            seqno, op, value, expire_at = hit
+            return seqno, op, value, expire_at
+
+    for meta in l0:
+        r = readers.get(meta.id)
+        if r is None:
+            continue
+        hit = r.get_full(key)
+        if hit is not None:
+            return hit
+
+    for level in levels:
+        meta = _level_find(level, key)
+        if meta is None:
+            continue
+        r = readers.get(meta.id)
+        if r is None:
+            continue
+        hit = r.get_full(key)
+        if hit is not None:
+            return hit
+
+    return None
+
+
 def _scan_source_iterators(sources, lo, hi):
     """Build ordered formal-record iterators for a range scan."""
     mems, l0, levels, readers = sources
@@ -1460,6 +1713,32 @@ def _scan_source_iterators(sources, lo, hi):
                 r = readers.get(meta.id)
                 if r is not None:
                     iterators.append(r.scan(lo, hi))
+    return iterators
+
+
+def _scan_full_source_iterators(sources, lo, hi):
+    """Build ordered five-element formal-record iterators for a scan.
+
+    Each yielded record is ``(op, seqno, key, value, expire_at)`` with
+    ``expire_at`` None for ordinary records.  Used by expiration cleanup,
+    which must observe stored expirations across memtables and SSTables.
+    """
+    mems, l0, levels, readers = sources
+    iterators = []
+    for mem in mems:
+        iterators.append(_mem_scan_full(mem, lo, hi))
+    for meta in l0:
+        r = readers.get(meta.id)
+        if r is not None and (lo is None or meta.max_key >= lo) and \
+           (hi is None or meta.min_key < hi):
+            iterators.append(r.scan_full(lo, hi))
+    for level in levels:
+        for meta in level:
+            if (lo is None or meta.max_key >= lo) and \
+               (hi is None or meta.min_key < hi):
+                r = readers.get(meta.id)
+                if r is not None:
+                    iterators.append(r.scan_full(lo, hi))
     return iterators
 
 
@@ -1956,6 +2235,47 @@ DB.acknowledge_subscription_position = DB.ack_subscription
 DB.confirm_event = DB.ack_subscription
 DB.ack_event = DB.ack_subscription
 DB.mark_subscription = DB.ack_subscription
+
+
+# Additional public aliases for the absolute-expiration (device-lease) API.
+DB.put_with_expiry = DB.put_expiring
+DB.put_with_expiration = DB.put_expiring
+DB.put_ttl = DB.put_expiring
+DB.insert_expiring = DB.put_expiring
+DB.set_expiring = DB.put_expiring
+DB.write_expiring = DB.put_expiring
+DB.lease = DB.put_expiring
+DB.register_lease = DB.put_expiring
+DB.put_lease = DB.put_expiring
+DB.grant_lease = DB.put_expiring
+
+DB.renew_lease = DB.renew
+DB.extend_lease = DB.renew
+DB.renew_expiry = DB.renew
+DB.update_expiry = DB.renew
+
+DB.touch = DB.touch_expiry
+DB.extend_expiry = DB.touch_expiry
+DB.set_expiry = DB.touch_expiry
+
+DB.expire_at_instant = DB.expire_due
+DB.sweep = DB.expire_due
+DB.purge_due = DB.expire_due
+DB.cleanup_due = DB.expire_due
+DB.delete_due = DB.expire_due
+DB.collect_expired = DB.expire_due
+DB.gc_expired = DB.expire_due
+DB.reap_expired = DB.expire_due
+DB.reap = DB.expire_due
+DB.sweep_expirations = DB.expire_due
+DB.cleanup_expirations = DB.expire_due
+DB.purge_expirations = DB.expire_due
+
+DB.expiry = DB.get_expiry
+DB.expires_at = DB.get_expiry
+DB.get_expiration = DB.get_expiry
+DB.expiration_of = DB.get_expiry
+DB.lease_expiry = DB.get_expiry
 
 
 class RoundFacade:

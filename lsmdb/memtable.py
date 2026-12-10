@@ -1,7 +1,9 @@
 """In-memory write buffer.
 
-Holds `key -> (seqno, op, value)` with at most one (the newest) record per
-key. Needs O(log n) insert and ordered range iteration.
+Holds `key -> (seqno, op, value, expire_at)` with at most one (the newest)
+record per key. Needs O(log n) insert and ordered range iteration.
+``expire_at`` is None for ordinary records and an absolute timestamp for a
+formal PUT that carries an expiration.
 
 Two backends:
   * ``sortedcontainers.SortedDict`` when available (fast, common).
@@ -142,9 +144,11 @@ class SkipList:
 class MemTable:
     """Ordered write buffer keyed by bytes.
 
-    Value stored is the tuple ``(seqno, op, value)``.  A later put/delete of
-    the same key overwrites in place, so the memtable always holds the newest
-    record per key.
+    Value stored is the tuple ``(seqno, op, value, expire_at)``.  ``expire_at``
+    is None for ordinary records and an absolute uint64 timestamp for a formal
+    PUT with an expiration.  A later put/delete of the same key overwrites in
+    place (and replaces any prior expiration), so the memtable always holds the
+    newest record per key.
     """
 
     def __init__(self, impl="auto", seed=None):
@@ -165,41 +169,47 @@ class MemTable:
             self.impl = "sorteddict"
         self.approx_bytes = 0
 
-    def put(self, key, seqno, op, value):
+    def put(self, key, seqno, op, value, expire_at=None):
         prev = self._d.get(key)
-        new_cost = encoded_size(key, value) + _ENTRY_OVERHEAD
+        new_cost = encoded_size(key, value, expire_at) + _ENTRY_OVERHEAD
         if prev is None:
             self.approx_bytes += new_cost
         else:
-            # replace: adjust accounting by value-size delta
-            _, _, old_value = prev
-            self.approx_bytes += len(value) - len(old_value)
-        self._d[key] = (seqno, op, value)
+            # replace: adjust accounting by value-size delta (including any
+            # change in the stored expiration field).
+            _, _, old_value, old_expire = prev
+            self.approx_bytes += (
+                len(value) - len(old_value)
+                + (8 if expire_at is not None else 0)
+                - (8 if old_expire is not None else 0)
+            )
+        self._d[key] = (seqno, op, value, expire_at)
 
     def get(self, key):
-        """Return (seqno, op, value) or None."""
+        """Return (seqno, op, value, expire_at) or None."""
         return self._d.get(key)
 
     def __len__(self):
         return len(self._d)
 
     def __iter__(self):
-        """Yield (key, (seqno, op, value)) in sorted key order."""
+        """Yield (key, (seqno, op, value, expire_at)) in sorted key order."""
         if self.impl == "skiplist":
             yield from self._d.items()
         else:
             yield from self._d.items()
 
     def range(self, lo, hi):
-        """Yield (key, (seqno, op, value)) for keys in [lo, hi), sorted."""
+        """Yield (key, (seqno, op, value, expire_at)) for keys in [lo, hi),
+        sorted."""
         for k in self._d.irange(lo, hi, inclusive=(True, False)):
             yield k, self._d[k]
 
     def scan_all(self):
-        """Yield encoded-style tuples (op, seqno, key, value) sorted by key,
-        for flushing to an SSTable."""
-        for key, (seqno, op, value) in self:
-            yield op, seqno, key, value
+        """Yield encoded-style tuples (op, seqno, key, value, expire_at)
+        sorted by key, for flushing to an SSTable."""
+        for key, (seqno, op, value, expire_at) in self:
+            yield op, seqno, key, value, expire_at
 
     def snapshot(self):
         """Return an independent, stable copy of this memtable's records.
@@ -209,6 +219,6 @@ class MemTable:
         view even while the live memtable receives later writes.
         """
         snap = MemTable(impl=self.impl)
-        for op, seqno, key, value in self.scan_all():
-            snap.put(key, seqno, op, value)
+        for op, seqno, key, value, expire_at in self.scan_all():
+            snap.put(key, seqno, op, value, expire_at)
         return snap

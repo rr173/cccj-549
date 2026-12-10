@@ -60,9 +60,25 @@ def test_memtable_overwrite_latest_wins(impl):
     mt = MemTable(impl=impl)
     mt.put(b"k", 1, OP_PUT, b"v1")
     mt.put(b"k", 5, OP_PUT, b"v2")
-    assert mt.get(b"k") == (5, OP_PUT, b"v2")
+    assert mt.get(b"k") == (5, OP_PUT, b"v2", None)
     mt.put(b"k", 9, OP_DELETE, b"")
-    assert mt.get(b"k") == (9, OP_DELETE, b"")
+    assert mt.get(b"k") == (9, OP_DELETE, b"", None)
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+def test_memtable_expiration_is_stored_and_replaced(impl):
+    mt = MemTable(impl=impl)
+    mt.put(b"k", 1, OP_PUT, b"v1", expire_at=100)
+    assert mt.get(b"k") == (1, OP_PUT, b"v1", 100)
+    # renewal replaces value and expiration
+    mt.put(b"k", 2, OP_PUT, b"v2", expire_at=200)
+    assert mt.get(b"k") == (2, OP_PUT, b"v2", 200)
+    # an ordinary put clears the expiration
+    mt.put(b"k", 3, OP_PUT, b"v3")
+    assert mt.get(b"k") == (3, OP_PUT, b"v3", None)
+    # a delete removes the expiration as well
+    mt.put(b"k", 4, OP_DELETE, b"")
+    assert mt.get(b"k") == (4, OP_DELETE, b"", None)
 
 
 @pytest.mark.parametrize("impl", IMPLS)
@@ -80,8 +96,14 @@ def test_memtable_scan_all_sorted(impl):
     keys = [b"z", b"a", b"m", b"b"]
     for i, k in enumerate(keys):
         mt.put(k, i, OP_PUT, b"v")
-    out = [k for _, _, k, _ in mt.scan_all()]
+    out = [k for _, _, k, _, _ in mt.scan_all()]
     assert out == sorted(keys)
+    # expiration round-trips through scan_all and snapshot()
+    mt.put(b"e", 99, OP_PUT, b"vv", expire_at=1234)
+    full = {rec[2]: rec[4] for rec in mt.scan_all()}
+    assert full[b"e"] == 1234 and full[b"z"] is None
+    snap = mt.snapshot()
+    assert snap.get(b"e") == (99, OP_PUT, b"vv", 1234)
 
 
 @pytest.mark.parametrize("impl", IMPLS)
