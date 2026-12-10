@@ -1,0 +1,8 @@
+# lsmdb runtime dependencies.
+#
+# The engine runs on the Python 3.8+ standard library ALONE — there are no
+# required third-party packages. The one optional package below only swaps in a
+# faster memtable backend; lsmdb auto-detects it and falls back to a built-in
+# skip list if it is missing, so the library is fully functional without it.
+
+sortedcontainers>=2.4.0   # optional: faster memtable (auto-detected)

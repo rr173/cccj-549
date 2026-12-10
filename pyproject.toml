@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lsmdb"
+version = "0.1.0"
+description = "A from-scratch, crash-safe LSM-tree key/value storage engine in pure Python"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "Vansh Singh" }]
+keywords = ["lsm-tree", "key-value", "storage-engine", "database", "wal", "sstable"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Database :: Database Engines/Servers",
+    "Intended Audience :: Developers",
+]
+dependencies = []
+
+[project.optional-dependencies]
+fast = ["sortedcontainers>=2.4.0"]
+dev = ["pytest>=7.0", "sortedcontainers>=2.4.0"]
+
+[project.urls]
+Homepage = "https://github.com/Vansh4195/lsmdb"
+
+[tool.setuptools]
+packages = ["lsmdb"]

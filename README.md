@@ -1,0 +1,238 @@
+# lsmdb
+
+A from-scratch **LSM-tree key/value storage engine** written in pure Python.
+
+The goal is a small, readable, *actually durable* engine that survives crashes
+and provably behaves like a key/value map. It is verified against an in-memory
+`dict` oracle across a large randomized op battery and against `SIGKILL`-based
+power-loss simulation. Keys and values are arbitrary `bytes`.
+
+- **Zero required dependencies** — runs on the Python 3.8+ standard library
+  alone. (`sortedcontainers` is auto-detected for a faster memtable; a built-in
+  skip list is the zero-dep fallback.)
+- **Durable** — every acknowledged write hits a write-ahead log and is
+  `fsync`'d (with `F_FULLFSYNC` on macOS) before the call returns.
+- **Crash-safe** — the set of live SSTables is committed through an atomically
+  replaced manifest; a crash mid-flush or mid-compaction never corrupts state.
+- **Real LSM** — immutable SSTables with per-file bloom filters and sparse
+  block indexes, a sequence-number recency model, and size-tiered / leveled /
+  hybrid compaction with a streaming k-way merge.
+
+```python
+import lsmdb
+
+db = lsmdb.open("/path/to/db")
+db.put(b"user:1", b"alice")     # durable on return (sync=True by default)
+assert db.get(b"user:1") == b"alice"
+db.delete(b"user:1")            # tombstone
+assert db.get(b"user:1") is None
+
+for k, v in db.scan(b"user:", b"user;"):   # sorted, deduped, tombstone-free
+    print(k, v)
+
+db.close()
+```
+
+---
+
+## Why an LSM tree?
+
+An LSM (Log-Structured Merge) tree turns random writes into sequential writes.
+Writes land in an in-memory sorted buffer (the *memtable*) and an append-only
+log (the *WAL*). When the memtable fills, it is flushed as a sorted, immutable
+file (an *SSTable*). Reads consult the memtable first, then the SSTables newest
+to oldest. A background *compaction* process merges SSTables to reclaim space
+from overwritten/deleted keys and to keep read amplification bounded. This is
+the design behind LevelDB, RocksDB, Cassandra, and many others.
+
+## Architecture
+
+```
+            put/delete                         get / scan
+                |                                   |
+                v                                   v
+        +---------------+                  newest ----------> oldest
+        |  WAL (fsync)  |                  memtable
+        +-------+-------+                     |
+                |                          L0 SSTables   (may overlap)
+                v                             |
+         active MemTable  --flush-->       L1 SSTables   (non-overlapping)
+         (sorted buffer)                      |
+                                           L2 ...        (10x larger each)
+                                              ^
+                                         compaction
+                                    (k-way merge, drop dead
+                                     versions + tombstones)
+
+   MANIFEST  = the single atomic commit point describing the live file set.
+```
+
+### On-disk formats
+
+All integers little-endian; CRC32 per WAL frame for corruption detection.
+
+**Logical record** (the shared unit used by the WAL, memtable encode, and
+SSTable — one serialization path, so there is no chance of two encoders
+disagreeing):
+
+```
+op:1  seqno:8  klen:4  vlen:4  key:klen  value:vlen
+```
+
+**WAL frame** (`wal_*.log`, append-only):
+
+```
+crc32:4  rlen:4  record:rlen
+```
+
+On recovery the WAL is read until EOF or the first bad/short/CRC-mismatch frame,
+then truncated there. A torn tail-write is the *expected* result of a crash and
+is not an error.
+
+**SSTable** (`sst_*.sst`, sorted + immutable):
+
+```
+[ data block 0 ][ data block 1 ]...[ bloom filter ][ sparse index ][ footer:40 ]
+```
+
+The 40-byte fixed footer (read by seeking `filesize - 40`) points at the bloom
+filter and the sparse index. The sparse index keeps one `(first_key, offset,
+length)` entry per ~4 KiB block; a `get` binary-searches the index, bloom-checks
+the file, then linear-scans a single block.
+
+**MANIFEST** (the catalog of live state) is written atomically:
+`write MANIFEST.tmp → fsync → os.replace → fsync dir`. It records the level
+layout, the next sequence number, the next file id, and a **log number** (the
+LevelDB mechanism that makes "manifest committed, old WAL not yet deleted" safe
+on recovery). A `MANIFEST.bak` is kept for forensic recovery.
+
+### Recency model
+
+A monotonically increasing **sequence number** is stamped on every record and
+persisted in the manifest. When the same key exists in multiple places, the
+highest seqno wins — that is the single source of truth for "newest", never file
+mtime or level. The k-way merge orders by `(key, -seqno)` and emits exactly one
+record (the newest) per key.
+
+## Crash safety, precisely
+
+- **A write is durable iff it was acknowledged.** `put`/`delete` append to the
+  WAL and `fsync` (default `sync=True`) before returning. After `SIGKILL`,
+  replaying the WAL reconstructs the exact pre-crash memtable.
+- **The manifest is the only commit point.** Compaction writes brand-new files,
+  then atomically swaps the manifest, then deletes obsolete inputs. A crash
+  before the swap leaves orphan files (garbage-collected on next open); a crash
+  after the swap but before the deletes leaves harmless orphans (also GC'd).
+  There is no window in which the live set is inconsistent.
+- **Log number.** When a memtable is flushed, the manifest records that all
+  earlier WAL segments are obsolete *before* deleting them. If the process dies
+  between the manifest save and the WAL delete, recovery **skips** the stale WAL
+  instead of replaying its old, low-seqno records over the newer SSTables.
+
+The crash test models this exactly: a child process applies a deterministic op
+sequence with `sync=True`, recording each acknowledged op, and is `SIGKILL`'d at
+a random point. The parent reopens and asserts the recovered state equals the
+oracle after applying ops `[0, k)` for some `k ≥ acked` — i.e. every
+acknowledged op survives, and the recovered state is a valid prefix of history
+(no invented, dropped-from-the-middle, or reordered data).
+
+## Public API
+
+```python
+db = lsmdb.open(path, options=lsmdb.Options(
+        memtable_max_bytes = 4 << 20,   # flush threshold
+        block_size         = 4 << 10,   # SSTable data block target
+        l0_compaction_trigger = 4,      # L0 files before size-tiered compaction
+        fanout             = 10,        # level size multiplier
+        base_level_bytes   = 32 << 20,
+        target_file_size   = 8 << 20,
+        bloom_fp_rate      = 0.01,
+        sync               = True,      # fsync WAL on every write
+        compaction         = "hybrid",  # "leveled" | "size_tiered" | "hybrid"
+        memtable_impl      = "auto",    # "auto" | "skiplist" | "sorteddict"
+))
+
+db.put(key, value)        # bytes -> bytes, durable on return
+db.get(key, default=None) # -> value | default
+db.delete(key)            # tombstone
+db.scan(lo, hi)           # yields (key, value), sorted, [lo, hi), streaming
+db.items() / db.keys()    # full iteration
+
+db[key]; db[key] = v; del db[key]; key in db   # Mapping sugar
+db.flush()                # force memtable -> SSTable (test/ops hook)
+db.compact()              # force full compaction
+db.stats()                # level sizes, file counts, memtable usage
+db.close()                # flush + fsync + release directory lock
+
+with lsmdb.open(path) as db:   # context manager
+    ...
+```
+
+A directory lock (`flock` on `lsmdb.LOCK`) prevents two processes opening the
+same database at once.
+
+## Module layout
+
+```
+lsmdb/
+  record.py      logical record encode/decode (single serialization path)
+  bloom.py       bloom filter (blake2b + Kirsch-Mitzenmacher double hashing)
+  memtable.py    sorted memtable; SortedDict or built-in skip list
+  wal.py         append+fsync writer; replay-and-truncate-torn-tail reader
+  sstable.py     SSTable writer/reader (footer/index/bloom/block scan)
+  merge.py       heap-based k-way merge with seqno dedup + tombstone drop
+  manifest.py    atomic manifest load/save, SSTMeta, log number
+  compaction.py  pick + execute size-tiered/leveled/hybrid compaction
+  db.py          orchestrator: open/get/put/delete/scan/flush/compact/close
+  errors.py      exception hierarchy
+tests/           unit roundtrips + oracle battery + SIGKILL/torn-tail crash test
+bench/bench.py   throughput/latency smoke
+demo.py          runnable end-to-end demo
+```
+
+## Running it
+
+```bash
+# no install needed for the library itself (stdlib only); pytest for tests:
+make venv          # create .venv + install pytest (+ optional sortedcontainers)
+
+make demo          # end-to-end feature demo
+make test          # full suite: unit + oracle battery + crash tests
+make crash         # just the SIGKILL / torn-tail durability proof
+make stress        # large 200k-op oracle battery
+make bench         # throughput / latency smoke
+
+# or directly:
+python demo.py
+python -m pytest -q
+LSMDB_BATTERY_N=200000 python tests/oracle_test.py
+```
+
+### Tests
+
+- **`tests/oracle_test.py`** — drives random `put`/`delete`/`get`/`scan`/`reopen`
+  against lsmdb *and* a `dict` oracle, asserting agreement at every step.
+  Thresholds are tiny so flushes and compactions fire hundreds of times during
+  a run. Parameterized over **both** memtable backends and **all three**
+  compaction strategies; ends with a forced full compaction + re-verify.
+- **`tests/crash_test.py`** — the headline durability proof: `SIGKILL` a child
+  mid-workload and verify the prefix invariant on recovery, plus a torn-WAL-tail
+  variant.
+- **`tests/unit_*_test.py`** — encode/decode identity, bloom zero-false-negatives
+  + fp rate, SSTable get/scan/corruption handling, WAL replay/torn-tail/CRC,
+  k-way merge dedup + tombstone rules, memtable + skip-list correctness.
+
+## Limitations (engineer honesty)
+
+- Single machine, single writer process. Not distributed, not MVCC, no
+  snapshots-across-transactions.
+- Pure-Python performance is modest by design — the project optimizes for
+  correctness and readability. Block size, bloom filter, and sparse index are
+  the tuning levers; the block reader is a clean seam for a future C/Cython swap.
+- On macOS, `fsync` alone does not guarantee platter durability, so `F_FULLFSYNC`
+  is used when available. Directory `fsync` (for rename durability) is a no-op on
+  some platforms and is guarded.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Author: Vansh Singh.
