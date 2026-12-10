@@ -27,3 +27,24 @@ class InvalidRoundError(RoundError):
 
 class OverlayError(RoundError):
     """A round-overlay batch is invalid (empty, duplicate key, bad range)."""
+
+
+class SubscriptionError(LSMDBError):
+    """Base class for key-range change subscription errors."""
+
+
+class InvalidSubscriptionError(SubscriptionError, ValueError):
+    """A subscription name, key interval, batch size, or position is invalid."""
+
+
+class SubscriptionExistsError(SubscriptionError, ValueError):
+    """A subscription with the requested name already exists."""
+
+
+class SubscriptionNotFoundError(SubscriptionError, KeyError):
+    """No subscription with the requested name is registered."""
+
+
+class SubscriptionPositionError(SubscriptionError, ValueError):
+    """A confirmation position is unknown, undelivered, or owned by another
+    subscription."""

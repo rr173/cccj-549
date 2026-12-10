@@ -24,6 +24,18 @@ fixed-round read transactions::
     assert db.get(b"config") == b"formal"
     db.close()
 
+Persistent key-range change subscriptions provide ordered, individually
+acknowledgeable formal write/delete records::
+
+    sub = db.subscribe("inspector-1", b"dev-00", b"dev-32")
+    db.put(b"dev-00", b"value")
+    batch = sub.fetch(100)          # [] when no unpaged records
+    sub.ack(batch[-1].position)
+    db.close()
+    db = lsmdb.open("/tmp/mydb")
+    sub = db.subscription("inspector-1")
+    assert sub.fetch(100) == []      # acknowledged prefix stays confirmed
+
 Quick start::
 
     import lsmdb
@@ -41,9 +53,20 @@ from .errors import (
     CorruptionError,
     DatabaseLockedError,
     InvalidRoundError,
+    InvalidSubscriptionError,
     LSMDBError,
     OverlayError,
     RoundError,
+    SubscriptionError,
+    SubscriptionExistsError,
+    SubscriptionNotFoundError,
+    SubscriptionPositionError,
+)
+from .subscriptions import (
+    ChangeRecord,
+    Subscription,
+    SubscriptionPosition,
+    SubscriptionManager,
 )
 
 __version__ = "0.1.0"
@@ -61,5 +84,14 @@ __all__ = [
     "RoundError",
     "InvalidRoundError",
     "OverlayError",
+    "Subscription",
+    "ChangeRecord",
+    "SubscriptionPosition",
+    "SubscriptionManager",
+    "SubscriptionError",
+    "InvalidSubscriptionError",
+    "SubscriptionExistsError",
+    "SubscriptionNotFoundError",
+    "SubscriptionPositionError",
     "__version__",
 ]

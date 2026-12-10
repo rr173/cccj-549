@@ -238,6 +238,95 @@ compaction still commits and finishes.
 A directory lock (`flock` on `lsmdb.LOCK`) prevents two processes opening the
 same database at once.
 
+### Persistent key-range change subscriptions
+
+An inspection worker often needs every formal write/delete in its assigned
+key segment, including repeated writes of the same value.  Point reads and
+scans only expose the newest value after compaction, so lsmdb maintains
+independent, durable per-subscription event queues.
+
+```python
+import lsmdb
+
+db = lsmdb.open("/tmp/inspection-db")
+
+# Half-open raw-byte interval [lo, hi).  None means unbounded on that side.
+low = db.subscribe(
+    "inspector-low",
+    lo=(0).to_bytes(8, "big"),
+    hi=(32).to_bytes(8, "big"),
+)
+broad = db.subscribe("inspector-broad", lo=None, hi=None)
+
+db.put((0).to_bytes(8, "big"), b"device-value")
+db.delete((1).to_bytes(8, "big"))
+
+# Fetch at most batch_size records.  An empty list means the current paging
+# cursor has no more records right now; this call never blocks.
+batch = low.fetch(64)
+for record in batch:
+    record.position      # subscription-local, acknowledgeable integer token
+    record.seqno        # engine-wide commit sequence
+    record.kind         # "put" or "delete"
+    record.op           # 0 for PUT, 1 for DELETE (also compares to strings)
+    record.key
+    record.value        # b"" for deletes
+
+# Fetching pages through the delivery cursor but does not advance the
+# confirmation cursor.  Confirm the last delivered position after the batch
+# has been durably processed by the inspector.
+low.ack(batch[-1].position)
+
+# The same operations are available through the database object and many
+# common aliases:
+db.fetch_subscription("inspector-low", 64)
+db.ack_subscription("inspector-low", batch[-1].position)
+db.subscription("inspector-low")          # reopen a handle in this process
+db.close()
+
+# Names, intervals, delivery watermarks and acknowledgement progress are
+# persisted.  After reopening, collect from the same name and replay a lost
+# acknowledgement with the original position.
+db = lsmdb.open("/tmp/inspection-db")
+low = db.subscription("inspector-low")
+assert low.ack_position == 1
+low.ack(batch[-1].position)               # idempotent for same/earlier prefix
+```
+
+Semantics:
+
+- A subscription receives only ordinary formal `put`/`delete` commits that
+  occur **after** successful creation and whose keys satisfy the half-open
+  byte-order interval.  Round overrides never appear in a subscription.
+- Every matching change is delivered once in engine commit order.  Repeated
+  writes of the identical value are separate records.
+- Each subscription has its own position namespace and cursors.  Overlapping
+  intervals are independent; a position token owned by another subscription
+  is rejected.  Acknowledging a position beyond the delivered high-water mark
+  is rejected.
+- `fetch(limit)` advances the process-local batch/delivery cursor and records
+  the durable delivered high-water mark used to validate confirmations; it does
+  **not** advance `ack_position`.  A restart resets the paging cursor to the
+  durable acknowledgement prefix, so unacknowledged records are redelivered.
+- `ack(position)` is a durable prefix confirmation.  Re-acknowledging the same
+  or an earlier confirmed position is a successful no-op/high-water replay.
+  Confirmation atomically updates `state.json`; whole event segments covered
+  by the acknowledgement are deleted, so a stopped/lagging subscription retains
+  only its own unconfirmed segment data while fully acknowledged overlapping
+  subscriptions release their disk space.
+- Subscription event frames are CRC-protected.  Synchronous formal writes first
+  fsync the main WAL; subscription segments are fsync'ed at segment rotation
+  and database flush/recovery barriers.  If a process exits between the formal
+  WAL commit and a private queue append, WAL replay reconciles the missing
+  events; torn tails are truncated and never become subscription records.
+- Subscription files live under `subscriptions/<name-hash>/`.  Compaction only
+  manages LSM SSTables and therefore does not remove subscription history;
+  acknowledgement-driven segment reclamation is what releases consumed feed
+  data.
+
+Common API aliases include `create_subscription`, `register_subscription`,
+`watch`, `fetch/poll/receive/collect_records`, and `confirm/acknowledge`.
+
 ## Module layout
 
 ```
@@ -251,6 +340,7 @@ lsmdb/
   manifest.py    atomic manifest load/save, SSTMeta, log number
   compaction.py  pick + execute size-tiered/leveled/hybrid compaction
   rounds.py      explicit rounds, override priority and round.log recovery
+  subscriptions.py named byte-range change queues, positions, ack/reclamation
   db.py          orchestrator: open/get/put/delete/scan/rounds/tx/flush/compact/close
   errors.py      exception hierarchy
 tests/           round-override tests + unit roundtrips + oracle battery + crash tests

@@ -31,6 +31,11 @@ from .rounds import (
     validate_target_round,
 )
 from .sstable import SSTableReader, SSTableWriter, _fsync_dir
+from .subscriptions import (
+    Subscription,
+    SubscriptionManager,
+    validate_batch_limit,
+)
 from .wal import WALReader, WALWriter, _full_fsync
 
 LOCK_NAME = "lsmdb.LOCK"
@@ -194,6 +199,7 @@ class DB:
         self._readers = {}           # file_id -> SSTableReader
         self._round_store = None     # RoundOverlayStore
         self._round = 0
+        self._subscriptions = None  # SubscriptionManager
         # Convenience object-oriented facade (RoundFacade is defined below and
         # resolved when an instance is constructed after module import).
         self.rounds = RoundFacade(self)
@@ -204,6 +210,11 @@ class DB:
         try:
             self._open()
         except Exception:
+            if self._subscriptions is not None:
+                try:
+                    self._subscriptions.close()
+                except Exception:
+                    pass
             if self._round_store is not None:
                 try:
                     self._round_store.close()
@@ -270,6 +281,14 @@ class DB:
             os.path.join(self.path, ROUND_LOG_NAME), sync=self.opt.sync
         )
         self._round = self._round_store.current_round
+
+        # Named key-range change subscriptions own private durable queues.
+        # Their recovery must be available while live WAL records are replayed
+        # so a crash between the formal WAL commit and queue append can be
+        # reconciled before the recovered WAL segments are removed.
+        self._subscriptions = SubscriptionManager(
+            self.path, sync=self.opt.sync
+        )
 
         # recover from WAL segments (oldest -> newest)
         self._recover_wal()
@@ -379,6 +398,10 @@ class DB:
                 recovered.put(key, seqno, op, value)
                 if seqno > max_seq:
                     max_seq = seqno
+                if self._subscriptions is not None:
+                    self._subscriptions.recover_committed(
+                        op, seqno, key, value
+                    )
             # truncate torn tail so future appends stay clean
             try:
                 file_size = os.path.getsize(path)
@@ -392,6 +415,8 @@ class DB:
         if any_records and len(recovered) > 0:
             # flush the recovered memtable to an SSTable so re-replay is bounded
             self._flush_memtable_to_sst(recovered)
+            if self._subscriptions is not None:
+                self._subscriptions.flush()
             # recovered data is now durable in an SSTable; advance log_number
             # past every live WAL and drop them.
             self._manifest.log_number = (live_wals[-1][0] + 1) if live_wals else log_floor
@@ -476,6 +501,11 @@ class DB:
 
         old_wal.close()
         self._flush_memtable_to_sst(old_mem)
+        # Persist private subscription event segments before the old WAL is
+        # marked obsolete and removed.  The WAL remains the reconciliation
+        # source for any queue tail interrupted by a crash before this barrier.
+        if self._subscriptions is not None:
+            self._subscriptions.flush()
         # Record that all WAL segments before the new active one are obsolete:
         # their data is now durable in the SSTable we just flushed + saved. If
         # we crash after this save() but before deleting old_wal_path, recovery
@@ -693,6 +723,10 @@ class DB:
             rec = encode(OP_PUT, seqno, key, value)
             self._wal.append(rec)  # durable on return when sync=True
             self._active.put(key, seqno, OP_PUT, value)
+            if self._subscriptions is not None:
+                self._subscriptions.record_commit(
+                    OP_PUT, seqno, key, value
+                )
             should_compact = self._maybe_flush()
         if should_compact:
             self._maybe_compact()
@@ -708,6 +742,10 @@ class DB:
             rec = encode(OP_DELETE, seqno, key, b"")
             self._wal.append(rec)
             self._active.put(key, seqno, OP_DELETE, b"")
+            if self._subscriptions is not None:
+                self._subscriptions.record_commit(
+                    OP_DELETE, seqno, key, b""
+                )
             should_compact = self._maybe_flush()
         if should_compact:
             self._maybe_compact()
@@ -813,6 +851,104 @@ class DB:
 
     def transaction(self):
         return self.read_transaction()
+
+    # ---- key-range change subscriptions -------------------------------
+    def subscribe(self, name=None, *args, **kwargs):
+        """Create a named persistent subscription to formal changes in a
+        raw-byte half-open key interval ``[lo, hi)``.
+
+        Natural calling conventions are accepted::
+
+            db.subscribe("inspect-low", b"low-00", b"low-32")
+            db.subscribe("all", lo=b"", hi=b"\\xff")
+            db.subscribe("range", (b"a", b"z"))
+            db.create_subscription(name="x", start_key=b"a", end_key=b"z")
+
+        The subscription starts at the next committed sequence number, so
+        writes that happened before creation are not replayed.  Returns a
+        :class:`~lsmdb.subscriptions.Subscription` handle.
+        """
+        name, lo, hi = _parse_subscription_args(name, args, kwargs)
+        with self._lock:
+            self._check_open()
+            runtime = self._subscriptions.create(
+                name, lo, hi, self._manifest.next_seqno
+            )
+            return Subscription(self._subscriptions, runtime.state.name, self)
+
+    def subscription(self, name):
+        """Return an existing named subscription handle."""
+        with self._lock:
+            self._check_open()
+            return Subscription(self._subscriptions, name, self)
+
+    def get_subscription(self, name):
+        return self.subscription(name)
+
+    def open_subscription(self, name):
+        return self.subscription(name)
+
+    def find_subscription(self, name):
+        return self.subscription(name)
+
+    def list_subscriptions(self):
+        with self._lock:
+            self._check_open()
+            return list(self._subscriptions.names())
+
+    def fetch_subscription(self, name, limit):
+        """Fetch the next page of unpaged subscription records.
+
+        ``limit`` must be a positive integer.  An empty list means no records
+        are currently available.  Fetching advances the process-local delivery
+        cursor and the durable delivered high-water mark used to validate
+        acknowledgements, but never advances acknowledgement progress.
+        """
+        validate_batch_limit(limit)
+        with self._lock:
+            self._check_open()
+            return self._subscriptions.fetch(name, limit)
+
+    def poll_subscription(self, name, limit):
+        return self.fetch_subscription(name, limit)
+
+    def receive_subscription(self, name, limit):
+        return self.fetch_subscription(name, limit)
+
+    def collect_subscription(self, name, limit):
+        return self.fetch_subscription(name, limit)
+
+    def read_subscription(self, name, limit):
+        return self.fetch_subscription(name, limit)
+
+    def fetch_changes(self, name, limit):
+        return self.fetch_subscription(name, limit)
+
+    def poll_changes(self, name, limit):
+        return self.fetch_subscription(name, limit)
+
+    def ack_subscription(self, name, position):
+        """Durably acknowledge that all records through ``position`` arrived."""
+        with self._lock:
+            self._check_open()
+            return self._subscriptions.ack(name, position)
+
+    def confirm_subscription(self, name, position):
+        return self.ack_subscription(name, position)
+
+    def acknowledge_subscription(self, name, position):
+        return self.ack_subscription(name, position)
+
+    def confirm_change(self, name, position):
+        return self.ack_subscription(name, position)
+
+    def ack_change(self, name, position):
+        return self.ack_subscription(name, position)
+
+    def subscription_status(self, name):
+        with self._lock:
+            self._check_open()
+            return self._subscriptions.status(name)
 
     # ---- reads ----------------------------------------------------------
     def _snapshot_sources(self):
@@ -943,6 +1079,8 @@ class DB:
             self._readers.clear()
             if self._round_store is not None:
                 self._round_store.close()
+            if self._subscriptions is not None:
+                self._subscriptions.close()
             self._manifest.save()
             _fsync_dir(self.path)
             self._closed = True
@@ -1060,6 +1198,126 @@ _REGISTER_END_KEYS = (
 
 def _is_round_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+_SUBSCRIPTION_NAME_KEYS = (
+    "subscription_name", "sub_name", "subscription", "sub",
+)
+_SUBSCRIPTION_LO_KEYS = (
+    "lo", "low", "lower", "lower_bound", "lo_key", "low_key",
+    "start", "start_key", "begin", "begin_key", "from_key",
+    "range_start", "left", "min_key",
+)
+_SUBSCRIPTION_HI_KEYS = (
+    "hi", "high", "upper", "upper_bound", "hi_key", "high_key",
+    "end", "end_key", "finish", "finish_key", "to_key",
+    "range_end", "right", "max_key",
+)
+_SUBSCRIPTION_RANGE_KEYS = (
+    "range", "interval", "key_range", "bounds", "span", "half_open_range",
+)
+_SUBSCRIPTION_IGNORED_KWARGS = ("if_exists", "exist_ok", "on_exists", "replace")
+
+
+def _pop_subscription_kw(kwargs, keys):
+    for key in keys:
+        if key in kwargs:
+            return kwargs.pop(key)
+    return _MISSING
+
+
+def _pair_from_interval_value(value):
+    """Interpret a tuple/list/dict/spec object as a ``(lo, hi)`` pair."""
+    if isinstance(value, (bytes, bytearray, memoryview, str, int)):
+        return _MISSING
+    if isinstance(value, slice):
+        return value.start, value.stop
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return value[0], value[1]
+    if isinstance(value, dict):
+        lo = None
+        hi = None
+        for key in _SUBSCRIPTION_LO_KEYS:
+            if key in value:
+                lo = value[key]
+                break
+        for key in _SUBSCRIPTION_HI_KEYS:
+            if key in value:
+                hi = value[key]
+                break
+        if lo is not None or hi is not None:
+            return lo, hi
+    lo = getattr(value, "lo", _MISSING)
+    hi = getattr(value, "hi", _MISSING)
+    if lo is not _MISSING and hi is not _MISSING:
+        return lo, hi
+    lower = getattr(value, "lower_bound", _MISSING)
+    upper = getattr(value, "upper_bound", _MISSING)
+    if lower is not _MISSING and upper is not _MISSING:
+        return lower, upper
+    return _MISSING
+
+
+def _parse_subscription_args(name, args, kwargs):
+    kwargs = dict(kwargs)
+
+    if name is None:
+        candidate = _pop_subscription_kw(kwargs, _SUBSCRIPTION_NAME_KEYS)
+        if candidate is not _MISSING:
+            name = candidate
+
+    range_value = _pop_subscription_kw(kwargs, _SUBSCRIPTION_RANGE_KEYS)
+    lo = _pop_subscription_kw(kwargs, _SUBSCRIPTION_LO_KEYS)
+    hi = _pop_subscription_kw(kwargs, _SUBSCRIPTION_HI_KEYS)
+
+    # These are compatibility controls for callers that expect an upsert-style
+    # registration; the durable contract still uses unique names and explicit
+    # lookup for an existing subscription.
+    for key in _SUBSCRIPTION_IGNORED_KWARGS:
+        kwargs.pop(key, None)
+
+    positional_lo = _MISSING
+    positional_hi = _MISSING
+    pos = tuple(args)
+    if len(pos) == 1:
+        pair = _pair_from_interval_value(pos[0])
+        if pair is not _MISSING:
+            positional_lo, positional_hi = pair
+        else:
+            positional_lo = pos[0]
+    elif len(pos) == 2:
+        positional_lo, positional_hi = pos
+    elif len(pos) > 2:
+        raise TypeError(
+            "subscribe takes name and at most (lo, hi) positional bounds"
+        )
+
+    if range_value is not _MISSING:
+        pair = _pair_from_interval_value(range_value)
+        if pair is _MISSING:
+            raise TypeError("subscription range must be a (lo, hi) pair")
+        if lo is _MISSING:
+            lo = pair[0]
+        if hi is _MISSING:
+            hi = pair[1]
+
+    if lo is _MISSING:
+        lo = positional_lo
+    if hi is _MISSING:
+        hi = positional_hi
+    if lo is _MISSING:
+        lo = None
+    if hi is _MISSING:
+        hi = None
+
+    if kwargs:
+        raise TypeError(
+            "unexpected subscribe keyword arguments: %s"
+            % ", ".join(sorted(kwargs))
+        )
+    if name is None:
+        raise TypeError("subscribe requires a subscription name")
+    return name, lo, hi
 
 
 def _extract_register_kwargs(kwargs):
@@ -1219,6 +1477,59 @@ DB.reader = DB.read_transaction
 ReadTransaction.range_scan = ReadTransaction.scan
 ReadTransaction.point_get = ReadTransaction.get
 ReadTransaction.close_read = ReadTransaction.close
+
+# Additional public aliases for the persistent change-subscription API.
+DB.create_subscription = DB.subscribe
+DB.register_subscription = DB.subscribe
+DB.add_subscription = DB.subscribe
+DB.add_change_subscription = DB.subscribe
+DB.create_change_subscription = DB.subscribe
+DB.subscribe_changes = DB.subscribe
+DB.subscribe_key_changes = DB.subscribe
+DB.watch = DB.subscribe
+DB.watch_range = DB.subscribe
+DB.change_feed = DB.subscribe
+
+DB.get_subscription_handle = DB.subscription
+DB.open_named_subscription = DB.subscription
+DB.change_subscription = DB.subscription
+DB.get_change_subscription = DB.subscription
+DB.subscription_handle = DB.subscription
+
+DB.poll = DB.fetch_subscription
+DB.poll_changes_batch = DB.fetch_subscription
+DB.get_subscription_batch = DB.fetch_subscription
+DB.read_subscription_batch = DB.fetch_subscription
+DB.collect_changes = DB.fetch_subscription
+DB.receive_changes = DB.fetch_subscription
+DB.get_subscription_events = DB.fetch_subscription
+DB.fetch_subscription_events = DB.fetch_subscription
+DB.read_subscription_events = DB.fetch_subscription
+DB.poll_subscription_events = DB.fetch_subscription
+DB.get_events = DB.fetch_subscription
+DB.fetch_events = DB.fetch_subscription
+DB.read_events = DB.fetch_subscription
+DB.poll_events = DB.fetch_subscription
+DB.get_records = DB.fetch_subscription
+DB.fetch_records = DB.fetch_subscription
+DB.read_records = DB.fetch_subscription
+DB.poll_records = DB.fetch_subscription
+DB.get_changes = DB.fetch_subscription
+DB.read_changes = DB.fetch_subscription
+DB.take_changes = DB.fetch_subscription
+DB.next_changes = DB.fetch_subscription
+
+DB.confirm = DB.ack_subscription
+DB.confirm_change_position = DB.ack_subscription
+DB.acknowledge_change = DB.ack_subscription
+DB.ack_changes = DB.ack_subscription
+DB.confirm_changes = DB.ack_subscription
+DB.commit_subscription_position = DB.ack_subscription
+DB.confirm_subscription_position = DB.ack_subscription
+DB.acknowledge_subscription_position = DB.ack_subscription
+DB.confirm_event = DB.ack_subscription
+DB.ack_event = DB.ack_subscription
+DB.mark_subscription = DB.ack_subscription
 
 
 class RoundFacade:
