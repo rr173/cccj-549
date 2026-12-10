@@ -168,6 +168,73 @@ with lsmdb.open(path) as db:   # context manager
     ...
 ```
 
+### Sampling rounds and temporary overrides
+
+The collection/calibration workflow can try a batch of binary parameter values
+for a few sampling rounds without changing the formal key/value state.
+
+```python
+db = lsmdb.open(path)
+db.put(b"calibration", b"formal-value")
+
+# One atomic batch: at least one key; keys inside the batch must be unique.
+# The interval is half-open: [start_round, end_round).
+batch_id = db.register_overrides(
+    {b"calibration": b"trial-value", b"other": b"trial-other"},
+    start_round=2,
+    end_round=6,
+)
+
+assert db.current_round() == 0       # rounds start at zero; no clock is used
+db.advance_round(2)                  # skip/repeat are allowed; backwards raises
+assert db.get(b"calibration") == b"trial-value"
+
+# Formal writes and deletes still modify the ordinary LSM data.  While an
+# override is active, point reads and byte-order scans prefer the override.
+db.put(b"calibration", b"background-formal-update")
+assert db.get(b"calibration") == b"trial-value"
+
+db.advance_round(6)                  # the batch expires at end_round
+assert db.get(b"calibration") == b"background-formal-update"
+```
+
+Priority when several active batches contain the same key:
+
+1. the batch with the larger `start_round` wins;
+2. for equal `start_round`, the later registered batch wins.
+
+Registration requires `start_round > current_round` and `end_round > start_round`.
+The alternative calling conventions `register_overrides(entries, start, end)`,
+`register_overrides(start, end, entries)`, and keyword names `start=`/`end=`
+are accepted, along with aliases such as `register_override`,
+`register_round_overrides`, and `advance_to_round`.
+
+A read-only transaction fixes both the round and the committed formal/overlay
+state at creation.  Copying the active memtable and pinning immutable SSTable
+readers means the first `get`/`scan` may happen much later without seeing
+subsequent writes, round advances, or compaction retirement:
+
+```python
+tx = db.read_transaction()          # aliases: begin_read(), snapshot()
+assert tx.round == 2
+db.advance_round(10)
+db.put(b"new", b"later")
+assert tx.get(b"calibration") == b"trial-value"
+assert list(tx.scan(b"", b"\xff")) == ...
+tx.close()                          # or: with db.read_transaction() as tx: ...
+```
+
+These transactions are process-local.  Round advances and batch registrations
+are appended as CRC-framed records to `round.log` and fsync'ed before
+acknowledgement; a torn tail is truncated on reopen, so recovery keeps complete
+prior operations and ignores partial writes.  The log is created lazily, so a
+database that never uses rounds has no additional metadata file.
+
+Compaction runs its expensive merge outside the short catalog lock.  A blocked
+or long compaction therefore does not prevent `advance_round()` or a synchronous
+`put()` from returning; open read transactions pin their SSTable readers and
+compaction still commits and finishes.
+
 A directory lock (`flock` on `lsmdb.LOCK`) prevents two processes opening the
 same database at once.
 
@@ -183,9 +250,10 @@ lsmdb/
   merge.py       heap-based k-way merge with seqno dedup + tombstone drop
   manifest.py    atomic manifest load/save, SSTMeta, log number
   compaction.py  pick + execute size-tiered/leveled/hybrid compaction
-  db.py          orchestrator: open/get/put/delete/scan/flush/compact/close
+  rounds.py      explicit rounds, override priority and round.log recovery
+  db.py          orchestrator: open/get/put/delete/scan/rounds/tx/flush/compact/close
   errors.py      exception hierarchy
-tests/           unit roundtrips + oracle battery + SIGKILL/torn-tail crash test
+tests/           round-override tests + unit roundtrips + oracle battery + crash tests
 bench/bench.py   throughput/latency smoke
 demo.py          runnable end-to-end demo
 ```
@@ -224,8 +292,8 @@ LSMDB_BATTERY_N=200000 python tests/oracle_test.py
 
 ## Limitations (engineer honesty)
 
-- Single machine, single writer process. Not distributed, not MVCC, no
-  snapshots-across-transactions.
+- Single machine, single writer process. Not distributed. The new round read
+  transactions are process-local fixed views, not cross-process MVCC snapshots.
 - Pure-Python performance is modest by design — the project optimizes for
   correctness and readability. Block size, bloom filter, and sparse index are
   the tuning levers; the block reader is a clean seam for a future C/Cython swap.

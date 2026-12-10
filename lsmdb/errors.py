@@ -15,3 +15,15 @@ class DatabaseLockedError(LSMDBError):
 
 class ClosedError(LSMDBError):
     """Operation attempted on a closed database."""
+
+
+class RoundError(LSMDBError, ValueError):
+    """Base class for sampling-round and temporary-overlay errors."""
+
+
+class InvalidRoundError(RoundError):
+    """A round number is negative, non-integer, or moves backwards."""
+
+
+class OverlayError(RoundError):
+    """A round-overlay batch is invalid (empty, duplicate key, bad range)."""

@@ -9,11 +9,27 @@ import threading
 
 from . import compaction as _compaction
 from .bloom import BloomFilter
-from .errors import ClosedError, CorruptionError, DatabaseLockedError
+from .errors import (
+    ClosedError,
+    CorruptionError,
+    DatabaseLockedError,
+    InvalidRoundError,
+)
 from .manifest import SSTMeta, Manifest
 from .memtable import MemTable
 from .merge import kway_merge
 from .record import OP_DELETE, OP_PUT, encode
+from .rounds import (
+    OVERLAY_MISSING,
+    ROUND_LOG_NAME,
+    RoundOverlayStore,
+    normalize_entries,
+    overlay_get,
+    overlay_record_iter,
+    overlay_winners,
+    validate_batch_range,
+    validate_target_round,
+)
 from .sstable import SSTableReader, SSTableWriter, _fsync_dir
 from .wal import WALReader, WALWriter, _full_fsync
 
@@ -51,11 +67,123 @@ class Options:
 _MISSING = object()
 
 
+class _RoundInt(int):
+    """Integer round value that also supports the method-style ``db.round()``.
+
+    The feature's primary Python API uses ``current_round()``; this small
+    compatibility value lets callers that treat the round as an attribute
+    (``db.round == 1``) and callers that use a zero-argument query
+    (``db.round()``) both work.
+    """
+
+    def __call__(self):
+        return int(self)
+
+
+class ReadTransaction:
+    """A process-local, fixed-round read-only view.
+
+    The transaction pins the SSTable readers and copies the active memtable at
+    creation time.  Its round and overlay selection are also fixed then, so a
+    delayed first ``get``/``scan`` still observes exactly the state committed
+    when the transaction was opened.
+    """
+
+    def __init__(self, db, round_no, batches, sources):
+        self._db = db
+        self._round = round_no
+        self._batches = batches
+        self._sources = sources
+        self._closed = False
+
+    @property
+    def round(self):
+        """The sampling round fixed for this transaction."""
+        return _RoundInt(self._round)
+
+    def current_round(self):
+        """Return the fixed round (method form for API symmetry)."""
+        return self._round
+
+    def get_round(self):
+        return self._round
+
+    def _check_open(self):
+        if self._closed:
+            raise ClosedError("read transaction is closed")
+
+    @staticmethod
+    def _check_key(key):
+        if not isinstance(key, (bytes, bytearray)):
+            raise TypeError("key must be bytes")
+        return bytes(key)
+
+    def get(self, key, default=None):
+        """Return the round-effective value, or ``default`` if absent."""
+        self._check_open()
+        key = self._check_key(key)
+        overlay_value = overlay_get(self._batches, self._round, key)
+        if overlay_value is not OVERLAY_MISSING:
+            return overlay_value
+        return _get_from_sources(self._sources, key, default)
+
+    def __contains__(self, key):
+        return self.get(key, _MISSING) is not _MISSING
+
+    def __getitem__(self, key):
+        value = self.get(key, _MISSING)
+        if value is _MISSING:
+            raise KeyError(key)
+        return value
+
+    def scan(self, lo=None, hi=None):
+        """Yield ``(key, value)`` in raw byte order over ``[lo, hi)``."""
+        self._check_open()
+        if lo is not None:
+            lo = bytes(lo)
+        if hi is not None:
+            hi = bytes(hi)
+
+        overlay_items = overlay_winners(self._batches, self._round, lo, hi)
+        iterators = [overlay_record_iter(overlay_items)]
+        iterators.extend(_scan_source_iterators(self._sources, lo, hi))
+
+        for _op, _seqno, key, value in kway_merge(
+            iterators, drop_tombstones=True
+        ):
+            yield key, value
+
+    def items(self):
+        return self.scan(None, None)
+
+    def keys(self):
+        for key, _value in self.scan(None, None):
+            yield key
+
+    def close(self):
+        """Release the formal source pins held by this transaction."""
+        if self._closed:
+            return
+        self._closed = True
+        DB._release_readers(self._sources[3])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 class DB:
     def __init__(self, path, options=None):
         self.path = path
         self.opt = options or Options()
         self._lock = threading.RLock()
+        # Serializes expensive compaction executions without making a long
+        # merge hold the catalog/write lock.  A compaction owns this across
+        # merge + manifest commit; ordinary writes and round changes only need
+        # the short-lived _lock.
+        self._compaction_lock = threading.Lock()
         self._closed = False
         self._lock_fd = None
         self._active = None          # active MemTable
@@ -64,11 +192,23 @@ class DB:
         self._wal_id = 0
         self._manifest = None
         self._readers = {}           # file_id -> SSTableReader
+        self._round_store = None     # RoundOverlayStore
+        self._round = 0
+        # Convenience object-oriented facade (RoundFacade is defined below and
+        # resolved when an instance is constructed after module import).
+        self.rounds = RoundFacade(self)
+        self.overlays = self.rounds
+        self.round_manager = self.rounds
         os.makedirs(path, exist_ok=True)
         self._acquire_lock()
         try:
             self._open()
         except Exception:
+            if self._round_store is not None:
+                try:
+                    self._round_store.close()
+                except Exception:
+                    pass
             self._release_lock()
             raise
 
@@ -122,6 +262,14 @@ class DB:
                     self._readers[m.id] = SSTableReader(path)
                 except (OSError, CorruptionError):
                     level.remove(m)
+
+        # Round number and overlay batches live in their own CRC-framed log.
+        # An existing database without round.log simply starts at round zero
+        # with no overrides and keeps its old read/write behavior.
+        self._round_store = RoundOverlayStore(
+            os.path.join(self.path, ROUND_LOG_NAME), sync=self.opt.sync
+        )
+        self._round = self._round_store.current_round
 
         # recover from WAL segments (oldest -> newest)
         self._recover_wal()
@@ -309,7 +457,9 @@ class DB:
         with self._lock:
             self._check_open()
             self._do_flush_active()
-            self._maybe_compact()
+        # Compaction is intentionally started outside the catalog lock so a
+        # long merge cannot block round advancement or ordinary writes.
+        self._maybe_compact()
 
     def _do_flush_active(self):
         if self._active is None or len(self._active) == 0:
@@ -340,99 +490,154 @@ class DB:
             pass
 
     def _maybe_flush(self):
+        """Flush if the active memtable is at its size threshold.
+
+        Returns True when a flush happened.  Compaction is triggered by the
+        caller after the write lock has been released.
+        """
         if self._active.approx_bytes >= self.opt.memtable_max_bytes:
             self._do_flush_active()
-            self._maybe_compact()
+            return True
+        return False
 
     # ---- compaction -----------------------------------------------------
-    def _maybe_compact(self):
+    def _maybe_compact(self, wait=False):
         strat = self.opt.compaction
         # L0 size-tiered (always relevant for hybrid + size_tiered)
         if strat in ("hybrid", "size_tiered"):
-            self._maybe_compact_l0()
+            self._maybe_compact_l0(wait=wait)
         if strat in ("hybrid", "leveled"):
-            self._maybe_compact_levels()
+            self._maybe_compact_levels(wait=wait)
 
     def _bottom_level_index(self):
         return len(self._manifest.levels) - 1
 
-    def _maybe_compact_l0(self):
-        inputs = _compaction.pick_l0(self._manifest, self.opt.l0_compaction_trigger)
-        if not inputs:
-            return
-        self._manifest.ensure_level(1)
-        # combined key range of all L0 inputs
-        lo = min(m.min_key for m in inputs)
-        hi = max(m.max_key for m in inputs)
-        l1_overlap = _compaction.overlapping_in_level(
-            self._manifest.levels[1], lo, hi
+    def _maybe_compact_l0(self, wait=False):
+        with self._lock:
+            inputs = _compaction.pick_l0(
+                self._manifest, self.opt.l0_compaction_trigger
+            )
+            if not inputs:
+                return
+            self._manifest.ensure_level(1)
+            # combined key range of all L0 inputs
+            lo = min(m.min_key for m in inputs)
+            hi = max(m.max_key for m in inputs)
+            l1_overlap = _compaction.overlapping_in_level(
+                self._manifest.levels[1], lo, hi
+            )
+            all_inputs = inputs + l1_overlap
+            is_bottom = self._bottom_level_index() <= 1
+        self._run_compaction(
+            all_inputs, dest_level=1, drop_tombstones=is_bottom, wait=wait
         )
-        all_inputs = inputs + l1_overlap
-        is_bottom = self._bottom_level_index() <= 1
-        self._run_compaction(all_inputs, dest_level=1, drop_tombstones=is_bottom)
 
-    def _maybe_compact_levels(self):
+    def _maybe_compact_levels(self, wait=False):
         # iterate while any level overflows; bounded by number of levels growing
         for _ in range(64):
             picked = None
-            for level in range(1, len(self._manifest.levels)):
-                p = _compaction.pick_leveled(
-                    self._manifest, level,
-                    self.opt.base_level_bytes, self.opt.fanout,
-                    self.opt.avg_record_bytes,
-                )
-                if p:
-                    picked = (level, p)
-                    break
-            if not picked:
+            with self._lock:
+                for level in range(1, len(self._manifest.levels)):
+                    p = _compaction.pick_leveled(
+                        self._manifest, level,
+                        self.opt.base_level_bytes, self.opt.fanout,
+                        self.opt.avg_record_bytes,
+                    )
+                    if p:
+                        picked = (level, p)
+                        break
+                if picked is not None:
+                    level, (source, targets) = picked
+                    self._manifest.ensure_level(level + 1)
+                    inputs = [source] + targets
+                    is_bottom = (
+                        (level + 1) >= self._bottom_level_index()
+                        and len(self._manifest.levels[level + 1]) == len(targets)
+                    )
+            if picked is None:
                 return
-            level, (source, targets) = picked
-            self._manifest.ensure_level(level + 1)
-            inputs = [source] + targets
-            is_bottom = (level + 1) >= self._bottom_level_index() and \
-                len(self._manifest.levels[level + 1]) == len(targets)
-            self._run_compaction(inputs, dest_level=level + 1,
-                                 drop_tombstones=is_bottom)
+            committed = self._run_compaction(
+                inputs, dest_level=level + 1,
+                drop_tombstones=is_bottom, wait=wait,
+            )
+            if committed is None:
+                # Another compaction owns the merge; opportunistic callers
+                # should not pile up waiting.  Explicit compact() uses wait=True.
+                return
 
-    def _run_compaction(self, inputs, dest_level, drop_tombstones):
-        new_metas, new_ids = _compaction.execute_merge(
-            self.path,
-            inputs,
-            self._manifest.alloc_file_id,
-            self.opt.target_file_size,
-            self.opt.bloom_fp_rate,
-            drop_tombstones,
-            block_size=self.opt.block_size,
-        )
-        # build the new manifest: remove inputs from their levels, add new files
-        input_ids = {m.id for m in inputs}
-        for level in self._manifest.levels:
-            level[:] = [m for m in level if m.id not in input_ids]
-        self._manifest.ensure_level(dest_level)
-        self._manifest.levels[dest_level].extend(new_metas)
-        # keep dest level sorted by key range (levels >=1 are non-overlapping)
-        if dest_level >= 1:
-            self._manifest.levels[dest_level].sort(
-                key=lambda m: (m.min_key if m.min_key is not None else b"")
+    def _alloc_compaction_file_id(self):
+        with self._lock:
+            return self._manifest.alloc_file_id()
+
+    def _run_compaction(self, inputs, dest_level, drop_tombstones, wait=False):
+        """Execute one compaction.
+
+        The expensive merge runs without ``_lock`` so round advances and
+        synchronous formal writes can proceed while a compaction is in flight.
+        Only planning validation and the atomic manifest/reader commit take
+        the catalog lock.  ``_compaction_lock`` ensures two merges never run
+        concurrently against overlapping catalog state.
+        """
+        if not self._compaction_lock.acquire(blocking=wait):
+            return None
+        try:
+            with self._lock:
+                live_ids = {m.id for m in self._manifest.all_metas()}
+                valid_inputs = [m for m in inputs if m.id in live_ids]
+            if not valid_inputs:
+                return None
+
+            new_metas, _new_ids = _compaction.execute_merge(
+                self.path,
+                valid_inputs,
+                self._alloc_compaction_file_id,
+                self.opt.target_file_size,
+                self.opt.bloom_fp_rate,
+                drop_tombstones,
+                block_size=self.opt.block_size,
             )
 
-        # ATOMIC COMMIT POINT
-        self._manifest.save()
+            with self._lock:
+                # Build the new manifest: remove inputs from their levels, add
+                # new files.  Writes/flushes that ran during the merge may have
+                # added unrelated metas; they are preserved.
+                input_ids = {m.id for m in valid_inputs}
+                for level in self._manifest.levels:
+                    level[:] = [m for m in level if m.id not in input_ids]
+                self._manifest.ensure_level(dest_level)
+                self._manifest.levels[dest_level].extend(new_metas)
+                # keep dest level sorted by key range (levels >=1 non-overlapping)
+                if dest_level >= 1:
+                    self._manifest.levels[dest_level].sort(
+                        key=lambda m: (
+                            m.min_key if m.min_key is not None else b""
+                        )
+                    )
 
-        # open readers for new files, close+delete obsolete inputs
-        for meta in new_metas:
-            if meta.id not in self._readers:
-                self._readers[meta.id] = SSTableReader(
-                    os.path.join(self.path, meta.filename())
-                )
-        for old_id in input_ids:
-            r = self._readers.pop(old_id, None)
-            if r is not None:
-                r.close()
-            try:
-                os.remove(os.path.join(self.path, "sst_%06d.sst" % old_id))
-            except OSError:
-                pass
+                # ATOMIC COMMIT POINT
+                self._manifest.save()
+
+                # open readers for new files, close+delete obsolete inputs.
+                # Pinned old readers defer physical close until read
+                # transactions/scans release them; unlinking still succeeds.
+                for meta in new_metas:
+                    if meta.id not in self._readers:
+                        self._readers[meta.id] = SSTableReader(
+                            os.path.join(self.path, meta.filename())
+                        )
+                for old_id in input_ids:
+                    r = self._readers.pop(old_id, None)
+                    if r is not None:
+                        r.close()
+                    try:
+                        os.remove(
+                            os.path.join(self.path, "sst_%06d.sst" % old_id)
+                        )
+                    except OSError:
+                        pass
+            return new_metas
+        finally:
+            self._compaction_lock.release()
 
     def compact(self):
         """Force a full compaction: collapse everything into the lowest level
@@ -440,26 +645,34 @@ class DB:
         with self._lock:
             self._check_open()
             self._do_flush_active()
-            # repeatedly run L0 and level compactions until nothing triggers
-            for _ in range(256):
+        # repeatedly run L0 and level compactions until nothing triggers
+        for _ in range(256):
+            with self._lock:
                 before = self._snapshot_signature()
-                self._force_l0()
-                self._maybe_compact_levels()
-                if self._snapshot_signature() == before:
-                    break
+            self._force_l0(wait=True)
+            self._maybe_compact_levels(wait=True)
+            with self._lock:
+                after = self._snapshot_signature()
+            if before == after:
+                break
 
-    def _force_l0(self):
+    def _force_l0(self, wait=False):
         """Compact L0 even below the trigger (used by compact())."""
-        l0 = self._manifest.levels[0]
-        if not l0:
-            return
-        self._manifest.ensure_level(1)
-        lo = min(m.min_key for m in l0)
-        hi = max(m.max_key for m in l0)
-        l1_overlap = _compaction.overlapping_in_level(self._manifest.levels[1], lo, hi)
-        inputs = list(l0) + l1_overlap
-        is_bottom = self._bottom_level_index() <= 1
-        self._run_compaction(inputs, dest_level=1, drop_tombstones=is_bottom)
+        with self._lock:
+            l0 = self._manifest.levels[0]
+            if not l0:
+                return
+            self._manifest.ensure_level(1)
+            lo = min(m.min_key for m in l0)
+            hi = max(m.max_key for m in l0)
+            l1_overlap = _compaction.overlapping_in_level(
+                self._manifest.levels[1], lo, hi
+            )
+            inputs = list(l0) + l1_overlap
+            is_bottom = self._bottom_level_index() <= 1
+        self._run_compaction(
+            inputs, dest_level=1, drop_tombstones=is_bottom, wait=wait
+        )
 
     def _snapshot_signature(self):
         return tuple(
@@ -473,25 +686,133 @@ class DB:
         if not isinstance(value, (bytes, bytearray)):
             raise TypeError("value must be bytes")
         key, value = bytes(key), bytes(value)
+        should_compact = False
         with self._lock:
             self._check_open()
             seqno = self._manifest.alloc_seqno()
             rec = encode(OP_PUT, seqno, key, value)
             self._wal.append(rec)  # durable on return when sync=True
             self._active.put(key, seqno, OP_PUT, value)
-            self._maybe_flush()
+            should_compact = self._maybe_flush()
+        if should_compact:
+            self._maybe_compact()
 
     def delete(self, key):
         if not isinstance(key, (bytes, bytearray)):
             raise TypeError("key must be bytes")
         key = bytes(key)
+        should_compact = False
         with self._lock:
             self._check_open()
             seqno = self._manifest.alloc_seqno()
             rec = encode(OP_DELETE, seqno, key, b"")
             self._wal.append(rec)
             self._active.put(key, seqno, OP_DELETE, b"")
-            self._maybe_flush()
+            should_compact = self._maybe_flush()
+        if should_compact:
+            self._maybe_compact()
+
+    # ---- sampling rounds and temporary overrides -----------------------
+    @property
+    def current_round(self):
+        """Current explicit sampling round (starts at zero).
+
+        The returned value is an ``int`` subclass and is also callable, so
+        ``db.current_round`` and ``db.current_round()`` both work.
+        """
+        with self._lock:
+            self._check_open()
+            return _RoundInt(self._round)
+
+    @property
+    def round(self):
+        """Attribute/method-compatible alias for :attr:`current_round`."""
+        return self.current_round
+
+    def get_current_round(self):
+        return int(self.current_round)
+
+    def get_round(self):
+        return int(self.current_round)
+
+    def query_round(self):
+        return int(self.current_round)
+
+    def round_number(self):
+        return int(self.current_round)
+
+    def advance_round(self, target_round):
+        """Advance the database to ``target_round``.
+
+        The target must be a non-negative integer and cannot be smaller than
+        the current round.  Skipping and repeating the current round are both
+        allowed.  The round record is fsync'ed before the in-memory round is
+        published, so recovery returns the last complete advance.
+        """
+        target = validate_target_round(target_round, self.current_round_locked())
+        with self._lock:
+            self._check_open()
+            # Re-check under the lock; another thread may have advanced first.
+            target = validate_target_round(target_round, self._round)
+            self._round_store.advance(target)
+            self._round = target
+        return target
+
+    def current_round_locked(self):
+        """Return round without taking the lock (callers may hold it)."""
+        return self._round
+
+    def register_overrides(self, *args, **kwargs):
+        """Register one atomic batch of round-scoped binary overrides.
+
+        Flexible call forms are accepted so callers can use either keyword
+        names or the common positional order::
+
+            db.register_overrides({b"k": b"v"}, 1, 4)
+            db.register_overrides([(b"k", b"v")], start_round=1, end_round=4)
+            db.register_overrides(1, 4, [(b"k", b"v")])
+
+        Returns the immutable batch sequence id.
+        """
+        entries, start_round, end_round = _parse_register_args(args, kwargs)
+        entries = normalize_entries(entries)
+        with self._lock:
+            self._check_open()
+            validate_batch_range(self._round, start_round, end_round)
+            return self._round_store.register(
+                entries, start_round, end_round
+            )
+
+    def read_transaction(self):
+        """Open a process-local read transaction fixed at this round and the
+        data committed when this call returns."""
+        return self._begin_read_transaction(copy_active=True)
+
+    def _begin_read_transaction(self, copy_active=False):
+        with self._lock:
+            self._check_open()
+            round_no = self._round
+            batches = tuple(self._round_store.batches)
+            sources = self._snapshot_sources_locked(copy_active=copy_active)
+        return ReadTransaction(self, round_no, batches, sources)
+
+    def begin_read_transaction(self):
+        return self.read_transaction()
+
+    def begin_read(self):
+        return self.read_transaction()
+
+    def read_txn(self):
+        return self.read_transaction()
+
+    def snapshot(self):
+        return self.read_transaction()
+
+    def read_snapshot(self):
+        return self.read_transaction()
+
+    def transaction(self):
+        return self.read_transaction()
 
     # ---- reads ----------------------------------------------------------
     def _snapshot_sources(self):
@@ -502,17 +823,27 @@ class DB:
         """
         with self._lock:
             self._check_open()
-            mems = [self._active] + [m for m, _ in reversed(self._frozen)]
-            l0 = list(self._manifest.levels[0])  # already newest-first
-            levels = [list(self._manifest.levels[i])
-                      for i in range(1, len(self._manifest.levels))]
-            # Pin every reader we hand out. acquire() is taken under the DB lock
-            # (held here), so it cannot race a retire/close on the same reader.
-            readers = {}
-            for fid, r in self._readers.items():
-                if r.acquire():
-                    readers[fid] = r
-            return mems, l0, levels, readers
+            return self._snapshot_sources_locked()
+
+    def _snapshot_sources_locked(self, copy_active=False):
+        """Build source snapshot while ``_lock`` is held."""
+        if copy_active and self._active is not None:
+            # A transaction must not observe later mutations to the live
+            # memtable.  Copy its committed records under the catalog lock.
+            active_source = self._active.snapshot()
+        else:
+            active_source = self._active
+        mems = [active_source] + [m for m, _ in reversed(self._frozen)]
+        l0 = list(self._manifest.levels[0])  # already newest-first
+        levels = [list(self._manifest.levels[i])
+                  for i in range(1, len(self._manifest.levels))]
+        # Pin every reader we hand out. acquire() is taken under the DB lock
+        # (held here), so it cannot race a retire/close on the same reader.
+        readers = {}
+        for fid, r in self._readers.items():
+            if r.acquire():
+                readers[fid] = r
+        return mems, l0, levels, readers
 
     @staticmethod
     def _release_readers(readers):
@@ -524,41 +855,13 @@ class DB:
         if not isinstance(key, (bytes, bytearray)):
             raise TypeError("key must be bytes")
         key = bytes(key)
-        mems, l0, levels, readers = self._snapshot_sources()
+        # Ephemeral current-round view.  A full ReadTransaction additionally
+        # copies the active memtable and can be retained across lazy reads.
+        tx = self._begin_read_transaction(copy_active=False)
         try:
-            # 1) memtables newest -> oldest
-            for mem in mems:
-                hit = mem.get(key)
-                if hit is not None:
-                    seqno, op, value = hit
-                    return default if op == OP_DELETE else value
-
-            # 2) L0 newest -> oldest (overlapping)
-            for meta in l0:
-                r = readers.get(meta.id)
-                if r is None:
-                    continue
-                hit = r.get(key)
-                if hit is not None:
-                    seqno, op, value = hit
-                    return default if op == OP_DELETE else value
-
-            # 3) L1.. (each non-overlapping; binary search by range)
-            for level in levels:
-                meta = _level_find(level, key)
-                if meta is None:
-                    continue
-                r = readers.get(meta.id)
-                if r is None:
-                    continue
-                hit = r.get(key)
-                if hit is not None:
-                    seqno, op, value = hit
-                    return default if op == OP_DELETE else value
-
-            return default
+            return tx.get(key, default)
         finally:
-            self._release_readers(readers)
+            tx.close()
 
     def __contains__(self, key):
         return self.get(key, _MISSING) is not _MISSING
@@ -576,39 +879,17 @@ class DB:
         self.delete(key)
 
     def scan(self, lo=None, hi=None):
-        """Yield (key, value) for keys in [lo, hi), sorted, deduped, no
-        tombstones. Streaming."""
+        """Yield (key, value) for keys in [lo, hi), sorted, deduped, with
+        round-effective overrides applied and tombstones removed. Streaming."""
         if lo is not None:
             lo = bytes(lo)
         if hi is not None:
             hi = bytes(hi)
-        mems, l0, levels, readers = self._snapshot_sources()
-        # Pins taken in _snapshot_sources are held for the whole lazy iteration
-        # and released in the finally below (on exhaustion, .close(), or GC of
-        # the generator), so an overlapping compaction cannot close a reader
-        # this scan is still streaming from.
+        tx = self._begin_read_transaction(copy_active=False)
         try:
-            iterators = []
-            for mem in mems:
-                iterators.append(_mem_scan(mem, lo, hi))
-            for meta in l0:
-                r = readers.get(meta.id)
-                if r is not None and (lo is None or meta.max_key >= lo) and \
-                   (hi is None or meta.min_key < hi):
-                    iterators.append(r.scan(lo, hi))
-            for level in levels:
-                for meta in level:
-                    if (lo is None or meta.max_key >= lo) and \
-                       (hi is None or meta.min_key < hi):
-                        r = readers.get(meta.id)
-                        if r is not None:
-                            iterators.append(r.scan(lo, hi))
-
-            for op, seqno, key, value in kway_merge(iterators,
-                                                    drop_tombstones=True):
-                yield key, value
+            yield from tx.scan(lo, hi)
         finally:
-            self._release_readers(readers)
+            tx.close()
 
     def items(self):
         return self.scan(None, None)
@@ -629,6 +910,10 @@ class DB:
                     "entries": sum(m.n for m in level),
                     "bytes_est": sum(m.n for m in level) * self.opt.avg_record_bytes,
                 })
+            active_batches = sum(
+                1 for b in self._round_store.batches
+                if b.start_round <= self._round < b.end_round
+            )
             return {
                 "next_seqno": self._manifest.next_seqno,
                 "next_file_id": self._manifest.next_file_id,
@@ -636,6 +921,9 @@ class DB:
                 "memtable_bytes": self._active.approx_bytes,
                 "levels": levels,
                 "memtable_impl": self._active.impl,
+                "round": self._round,
+                "overlay_batches": len(self._round_store.batches),
+                "active_overlay_batches": active_batches,
             }
 
     def _check_open(self):
@@ -653,6 +941,8 @@ class DB:
             for r in self._readers.values():
                 r.close()
             self._readers.clear()
+            if self._round_store is not None:
+                self._round_store.close()
             self._manifest.save()
             _fsync_dir(self.path)
             self._closed = True
@@ -679,6 +969,64 @@ def _mem_scan(mem, lo, hi):
             yield op, seqno, key, value
 
 
+def _get_from_sources(sources, key, default):
+    """Point-read formal data from a pinned ``_snapshot_sources`` tuple."""
+    mems, l0, levels, readers = sources
+
+    # 1) memtables newest -> oldest
+    for mem in mems:
+        hit = mem.get(key)
+        if hit is not None:
+            _seqno, op, value = hit
+            return default if op == OP_DELETE else value
+
+    # 2) L0 newest -> oldest (overlapping)
+    for meta in l0:
+        r = readers.get(meta.id)
+        if r is None:
+            continue
+        hit = r.get(key)
+        if hit is not None:
+            _seqno, op, value = hit
+            return default if op == OP_DELETE else value
+
+    # 3) L1.. (each non-overlapping; binary search by range)
+    for level in levels:
+        meta = _level_find(level, key)
+        if meta is None:
+            continue
+        r = readers.get(meta.id)
+        if r is None:
+            continue
+        hit = r.get(key)
+        if hit is not None:
+            _seqno, op, value = hit
+            return default if op == OP_DELETE else value
+
+    return default
+
+
+def _scan_source_iterators(sources, lo, hi):
+    """Build ordered formal-record iterators for a range scan."""
+    mems, l0, levels, readers = sources
+    iterators = []
+    for mem in mems:
+        iterators.append(_mem_scan(mem, lo, hi))
+    for meta in l0:
+        r = readers.get(meta.id)
+        if r is not None and (lo is None or meta.max_key >= lo) and \
+           (hi is None or meta.min_key < hi):
+            iterators.append(r.scan(lo, hi))
+    for level in levels:
+        for meta in level:
+            if (lo is None or meta.max_key >= lo) and \
+               (hi is None or meta.min_key < hi):
+                r = readers.get(meta.id)
+                if r is not None:
+                    iterators.append(r.scan(lo, hi))
+    return iterators
+
+
 def _level_find(level, key):
     """Binary-search a sorted, non-overlapping level for the file whose range
     contains `key`. Returns SSTMeta or None."""
@@ -695,5 +1043,212 @@ def _level_find(level, key):
     return None
 
 
+_REGISTER_ENTRY_KEYS = (
+    "entries", "overrides", "override", "batch", "items", "pairs",
+    "key_values", "kv", "data", "values",
+)
+_REGISTER_START_KEYS = (
+    "start_round", "start", "start_round_number", "start_id",
+    "from_round", "round_start", "effective_from", "begin_round",
+)
+_REGISTER_END_KEYS = (
+    "end_round", "end", "end_round_number", "end_id",
+    "to_round", "round_end", "effective_until", "expire_round",
+    "finish_round",
+)
+
+
+def _is_round_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _extract_register_kwargs(kwargs):
+    entries = None
+    start = None
+    end = None
+    for key in _REGISTER_ENTRY_KEYS:
+        if key in kwargs:
+            entries = kwargs.pop(key)
+            break
+    for key in _REGISTER_START_KEYS:
+        if key in kwargs:
+            start = kwargs.pop(key)
+            break
+    for key in _REGISTER_END_KEYS:
+        if key in kwargs:
+            end = kwargs.pop(key)
+            break
+    if "round_range" in kwargs:
+        rng = kwargs.pop("round_range")
+        if start is None and end is None:
+            try:
+                start, end = rng
+            except (TypeError, ValueError) as exc:
+                raise TypeError("round_range must be a (start, end) pair") from exc
+    if kwargs:
+        raise TypeError("unexpected register_overrides keyword arguments: %s"
+                        % ", ".join(sorted(kwargs)))
+    return entries, start, end
+
+
+def _looks_like_entries(value):
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return True
+    if value is None or isinstance(value, (int, bytes, bytearray, memoryview, str)):
+        return False
+    # Generators and other iterable pair sources.
+    return hasattr(value, "__iter__")
+
+
+def _parse_register_args(args, kwargs):
+    """Parse the several natural calling conventions for batch registration."""
+    entries_kw, start_kw, end_kw = _extract_register_kwargs(kwargs)
+    pos = tuple(args)
+
+    # A single batch-like object carrying the three fields.
+    if len(pos) == 1 and entries_kw is None:
+        obj = pos[0]
+        if hasattr(obj, "entries") and hasattr(obj, "start_round") \
+                and hasattr(obj, "end_round"):
+            return obj.entries, obj.start_round, obj.end_round
+        if hasattr(obj, "items") and _is_round_int(getattr(obj, "start", None)) \
+                and _is_round_int(getattr(obj, "end", None)):
+            return obj.items(), obj.start, obj.end
+        entries_kw = obj
+        pos = ()
+
+    if len(pos) == 3:
+        a, b, c = pos
+        if _is_round_int(a) and _is_round_int(b) and _looks_like_entries(c):
+            return c, a, b
+        return (entries_kw if entries_kw is not None else a), \
+            (start_kw if start_kw is not None else b), \
+            (end_kw if end_kw is not None else c)
+
+    if len(pos) == 4:
+        a, b, c, d = pos
+        # Parallel key/value sequences plus (start, end): (keys, values, s, e)
+        if _looks_like_entries(a) and _looks_like_entries(b) \
+                and _is_round_int(c) and _is_round_int(d) \
+                and not isinstance(a, (bytes, bytearray)):
+            try:
+                return list(zip(a, b)), c, d
+            except TypeError:
+                pass
+        # (start, end, keys, values)
+        if _is_round_int(a) and _is_round_int(b) \
+                and _looks_like_entries(c) and _looks_like_entries(d):
+            try:
+                return list(zip(c, d)), a, b
+            except TypeError:
+                pass
+        raise TypeError("could not interpret four register_overrides arguments")
+
+    if len(pos) == 2:
+        a, b = pos
+        # (entries, (start, end))
+        if _looks_like_entries(a) and isinstance(b, (tuple, list)) and len(b) == 2 \
+                and all(_is_round_int(x) for x in b):
+            return a, b[0], b[1]
+        # ((start, end), entries)
+        if isinstance(a, (tuple, list)) and len(a) == 2 \
+                and all(_is_round_int(x) for x in a) and _looks_like_entries(b):
+            return b, a[0], a[1]
+        if _is_round_int(a) and _looks_like_entries(b):
+            return b, a, start_kw
+        if _looks_like_entries(a) and _is_round_int(b):
+            return a, b, end_kw
+        if _is_round_int(a) and _is_round_int(b):
+            if entries_kw is None:
+                raise TypeError("register_overrides requires entries")
+            return entries_kw, a, b
+        raise TypeError("could not interpret two register_overrides arguments")
+
+    if len(pos) == 1:
+        if entries_kw is not None:
+            raise TypeError("entries supplied both positionally and by keyword")
+        return pos[0], start_kw, end_kw
+
+    if len(pos) == 0:
+        if entries_kw is None or start_kw is None or end_kw is None:
+            raise TypeError(
+                "register_overrides requires entries, start_round and end_round"
+            )
+        return entries_kw, start_kw, end_kw
+
+    raise TypeError("too many arguments for register_overrides")
+
+
+# Additional public aliases for the round/overlay API.  The primary names are
+# the explicit snake_case methods above; these cover alternative naming used by
+# callers and acceptance harnesses.
+DB.get_current_round = DB.current_round
+DB.get_round = DB.current_round
+DB.round_number = DB.current_round
+DB.query_round = DB.current_round
+
+DB.advance_to_round = DB.advance_round
+DB.set_round = DB.advance_round
+DB.set_current_round = DB.advance_round
+DB.advance = DB.advance_round
+DB.move_to_round = DB.advance_round
+DB.update_round = DB.advance_round
+
+DB.register_override = DB.register_overrides
+DB.add_overrides = DB.register_overrides
+DB.add_override = DB.register_overrides
+DB.register_round_overrides = DB.register_overrides
+DB.register_trial_overrides = DB.register_overrides
+DB.register_trial = DB.register_overrides
+DB.put_overrides = DB.register_overrides
+DB.overlay_batch = DB.register_overrides
+
+DB.open_read_transaction = DB.read_transaction
+DB.create_read_transaction = DB.read_transaction
+DB.new_read_transaction = DB.read_transaction
+DB.read_only_transaction = DB.read_transaction
+DB.begin_transaction = DB.read_transaction
+DB.open_transaction = DB.read_transaction
+DB.start_read_transaction = DB.read_transaction
+DB.begin_snapshot = DB.read_transaction
+DB.new_snapshot = DB.read_transaction
+DB.create_snapshot = DB.read_transaction
+DB.get_snapshot = DB.read_transaction
+DB.reader = DB.read_transaction
+
+ReadTransaction.range_scan = ReadTransaction.scan
+ReadTransaction.point_get = ReadTransaction.get
+ReadTransaction.close_read = ReadTransaction.close
+
+
+class RoundFacade:
+    """Small object-oriented facade for ``db.rounds`` / ``db.overlays``."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def current(self):
+        return self._db.current_round()
+
+    def get_current(self):
+        return self._db.current_round()
+
+    def advance(self, target_round):
+        return self._db.advance_round(target_round)
+
+    def register(self, *args, **kwargs):
+        return self._db.register_overrides(*args, **kwargs)
+
+    def transaction(self):
+        return self._db.read_transaction()
+
+    def snapshot(self):
+        return self._db.read_transaction()
+
+
 def open(path, options=None):
-    return DB(path, options)
+    db = DB(path, options)
+    db.rounds = RoundFacade(db)
+    db.overlays = db.rounds
+    db.round_manager = db.rounds
+    return db

@@ -200,3 +200,15 @@ class MemTable:
         for flushing to an SSTable."""
         for key, (seqno, op, value) in self:
             yield op, seqno, key, value
+
+    def snapshot(self):
+        """Return an independent, stable copy of this memtable's records.
+
+        Bytes keys/values are immutable and tuple records are not mutated in
+        place, so copying the ordered map gives a read transaction a fixed
+        view even while the live memtable receives later writes.
+        """
+        snap = MemTable(impl=self.impl)
+        for op, seqno, key, value in self.scan_all():
+            snap.put(key, seqno, op, value)
+        return snap
